@@ -64,7 +64,7 @@ for the same thing.
   |  descriptors, protocol, transport                     |
   +---------------------------+---------------------------+
                               |
-                           USB HID
+              USB HID, or a stream of bytes
 ```
 
 A layer can use the layer below it. A layer cannot use a layer above it.
@@ -83,7 +83,7 @@ at the same time.
 
 | Layer | Package |
 |---|---|
-| Device layer | `pkg/core`, `pkg/hid` (transport of macOS) |
+| Device layer | `pkg/core`, `pkg/hid` (HID transport of macOS), `pkg/stream` (serial ports and TCP connections of macOS) |
 | Probe | `pkg/probe` |
 | Engine | `pkg/engine`, `pkg/text` (label text) |
 | GUI application | `pkg/app`, `pkg/sys` (macOS functions), `pkg/control` (control socket) |
@@ -100,7 +100,9 @@ the menu bar item and for the start at login is shell code in `pkg/app` and
 See decisions [0020](decisions/0020-menu-bar-item-and-dock-icon.md) and
 [0021](decisions/0021-start-at-login.md). A different program can control
 OpenCraft through a socket of the shell, when the user permits it. See
-[decision 0040](decisions/0040-control-socket.md). The layout of the window is in
+[decision 0040](decisions/0040-control-socket.md). A device model can be on a
+stream of bytes and not on USB HID. See
+[decision 0048](decisions/0048-device-model-on-a-stream-of-bytes.md). The layout of the window is in
 [decision 0029](decisions/0029-window-layout.md), and its design language is
 in [DESIGN.md](DESIGN.md). The built-in action handlers are not a layer:
 they use only the handler interface of the engine (rule 8).
@@ -143,7 +145,8 @@ These rules stay true in all phases.
    [kb/macos-permissions.md](kb/macos-permissions.md).
 7. **Tests without hardware.** The transport is behind an interface that has a
    fake implementation. All code above the transport can run in a test with no
-   device.
+   device. A stream of bytes is behind a second interface with a fake
+   implementation.
 
 ### Engine
 

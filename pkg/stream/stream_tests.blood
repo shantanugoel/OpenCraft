@@ -1,0 +1,212 @@
+namespace oc.stream
+
+// These tests open a pseudo-terminal, `/dev/null`, and TCP ports of the loopback interface.
+// They open no device.
+
+/// Each value that a terminal in the usual mode changes: line ends, and the control characters.
+priv fn hard_bytes() -> Vec<u8> {
+    [0x00u8, 0x03u8, 0x04u8, 0x0Au8, 0x0Du8, 0x11u8, 0x13u8, 0x7Fu8, 0xFFu8, 97u8]
+}
+
+/// A pseudo-terminal: the file descriptor of the program side, and the path of the device side.
+priv fn pseudo_terminal() -> (i64, str) needs { Native } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let len: [i32; 1] = [0]
+    let fd = Native.test_pty(mut buf.view_of_mut(), mut len)
+    let n = std.num.max(len[0], 0).to_u64()
+    (fd, std.text.from_utf8_lossy(buf[0u64..n]))
+}
+
+/// Read `count` bytes from the stream `stream`, or fewer if no byte comes for 2 seconds.
+priv fn read_count(stream: u64, count: u64) -> Vec<u8> needs { oc.core.ByteStream } fails { oc.core.DeviceError } {
+    let got: Vec<u8> = []
+    while got.len() < count {
+        match oc.core.ByteStream.read_some(stream, 64u64, 2000u64)? {
+            .Some(part) => got.push_bytes(part),
+            .None => break,
+        }
+    }
+    got
+}
+
+/// Read `count` bytes from the file descriptor `fd` of a test.
+priv fn read_fd(fd: i64, count: u64) -> Vec<u8> needs { Native } {
+    let got: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+    while got.len() < count {
+        let n = Native.read(fd, mut buf.view_of_mut(), 2000u64)
+        if n <= 0 { break }
+        got.push_bytes(buf[0u64..n.to_u64()])
+    }
+    got
+}
+
+test "bytes move in the two directions of a serial port with no change" {
+    provide { Native, ByteStream.Live } {
+        let (program, path) = pseudo_terminal()
+        assert program >= 0
+        defer Native.close(program)
+        let .Some(port) = oc.core.ByteStream.open(.Serial { path: path.clone() }, "")? else { assert false; return }
+        defer oc.core.ByteStream.close(port)
+
+        // No byte: the time limit expires.
+        assert oc.core.ByteStream.read_some(port, 64u64, 20u64)? == .None
+
+        // To the port.
+        let data = hard_bytes()
+        assert Native.write(program, data, 1000u64) == 0
+        assert read_count(port, data.len())? == data
+
+        // From the port, with no echo back to it.
+        oc.core.ByteStream.write_all(port, data)?
+        assert read_fd(program, data.len()) == data
+        assert oc.core.ByteStream.read_some(port, 64u64, 20u64)? == .None
+    }
+}
+
+test "a serial port that goes away is a disconnection" {
+    provide { Native, ByteStream.Live } {
+        let (program, path) = pseudo_terminal()
+        assert program >= 0
+        let .Some(port) = oc.core.ByteStream.open(.Serial { path: path.clone() }, "")? else {
+            Native.close(program)
+            assert false
+            return
+        }
+        defer oc.core.ByteStream.close(port)
+        Native.close(program)
+        let r = try { oc.core.ByteStream.read_some(port, 8u64, 2000u64)? }
+        assert r is .Err(.Disconnected)
+    }
+}
+
+test "a path that is no serial port does not open" {
+    provide { Native, ByteStream.Live } {
+        // No file: the device is not there now.
+        assert oc.core.ByteStream.open(.Serial { path: "/dev/cu.no-such-port" }, "")? == .None
+        // A file that is not a terminal.
+        let r = try { oc.core.ByteStream.open(.Serial { path: "/dev/null" }, "")? }
+        assert r is .Err(.Transport { .. })
+        // No serial port has this text in its name.
+        assert first_port("no-port-has-this-text") == .None
+        assert oc.core.ByteStream.open(.FirstSerial, "no-port-has-this-text")? == .None
+    }
+}
+
+test "bytes move in the two directions of a tcp connection" {
+    provide { Native, ByteStream.Live } {
+        let port_buf: [i32; 1] = [0]
+        let listener = Native.test_listen(mut port_buf)
+        assert listener >= 0
+        let port = std.num.clamp(port_buf[0], 0, 65535).to_u16()
+        let address = oc.core.StreamAddress.Tcp { host: "127.0.0.1", port }
+
+        let .Some(stream) = oc.core.ByteStream.open(address, "")? else {
+            Native.close(listener)
+            assert false
+            return
+        }
+        defer oc.core.ByteStream.close(stream)
+        let peer = Native.test_accept(listener, 2000u64)
+        Native.close(listener)
+        assert peer >= 0
+
+        assert oc.core.ByteStream.read_some(stream, 64u64, 20u64)? == .None
+        let data = hard_bytes()
+        assert Native.write(peer, data, 1000u64) == 0
+        assert read_count(stream, data.len())? == data
+        oc.core.ByteStream.write_all(stream, data)?
+        assert read_fd(peer, data.len()) == data
+
+        // More than one read holds: all of it arrives, in the order of the bytes.
+        let large: Vec<u8> = Vec.with_capacity(60_000u64)
+        for i in 0u64..60_000u64 {
+            large.push((i % 251u64).to_u8())
+        }
+        assert Native.write(peer, large, 5000u64) == 0
+        assert read_count(stream, large.len())? == large
+
+        // The other end closes the connection.
+        Native.close(peer)
+        let r = try { oc.core.ByteStream.read_some(stream, 8u64, 2000u64)? }
+        assert r is .Err(.Disconnected)
+
+        // Nothing listens at the address now.
+        assert oc.core.ByteStream.open(address, "")? == .None
+    }
+}
+
+priv fn drop_fake_hid(move m: std.sync.Mutex<oc.core.FakeHidState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn drop_fake_clock(move m: std.sync.Mutex<oc.core.FakeClockState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+/// The devices on streams: the first model on a stream of the table, at `address`.
+priv fn first_stream_model_at(address: str) -> oc.core.StreamDevices {
+    let out = oc.core.StreamDevices.new()
+    for d in oc.core.descriptors() {
+        if d.stream.is_some() {
+            out.add(d, address)
+            break
+        }
+    }
+    out
+}
+
+test "a link operates a device at a tcp address" {
+    let hid_state = std.sync.Mutex.new(oc.core.FakeHidState.new())
+    defer drop_fake_hid(move hid_state)
+    let clk = std.sync.Mutex.new(oc.core.FakeClockState.new())
+    defer drop_fake_clock(move clk)
+    provide { Native, ByteStream.Live } {
+        // The test is the device: it listens, and it reads and writes the frames.
+        let port_buf: [i32; 1] = [0]
+        let listener = Native.test_listen(mut port_buf)
+        assert listener >= 0
+        defer Native.close(listener)
+        let pads = oc.core.StreamBox.new(first_stream_model_at("127.0.0.1:${port_buf[0]}"))
+        defer pads.release()
+
+        provide {
+            oc.core.HidTransport.Fake(hid_state),
+            oc.core.HidTransport.WithStreams(pads),
+            oc.core.SleepClock.Fake(clk),
+        } {
+            let link = oc.core.Link.new()
+            defer link.close()
+            assert link.next_event(100u64)? == .Connected
+            let peer = Native.test_accept(listener, 2000u64)
+            assert peer >= 0
+
+            // An input report from the device.
+            let press: Vec<u8> = [65u8, 67u8, 75u8, 0u8, 0u8, 79u8, 75u8, 0u8, 0u8, 0x03u8, 0x01u8]
+            assert Native.write(peer, oc.core.encode_frame(oc.core.FRAME_INPUT, press), 1000u64) == 0
+            let .Input(report) = link.next_event(2000u64)? else { assert false; return }
+            assert report.len() == oc.core.INPUT_REPORT_SIZE
+            assert report[0u64..press.len()] == press
+
+            // The start sequence arrives at the device as 4 frames.
+            let want: Vec<u8> = []
+            want.push_bytes(oc.core.encode_frame(oc.core.FRAME_REPORT, b"CRT\x00\x00DIS"))
+            want.push_bytes(oc.core.encode_frame(oc.core.FRAME_REPORT, [67u8, 82u8, 84u8, 0u8, 0u8, 76u8, 73u8, 71u8, 0u8, 0u8, 80u8]))
+            want.push_bytes(oc.core.encode_frame(oc.core.FRAME_REPORT, [67u8, 82u8, 84u8, 0u8, 0u8, 67u8, 76u8, 69u8, 0u8, 0u8, 0u8, 0xFFu8]))
+            want.push_bytes(oc.core.encode_frame(oc.core.FRAME_REPORT, b"CRT\x00\x00STP"))
+            link.device_view()?.start(80u8)?
+            assert read_fd(peer, want.len()) == want
+
+            // The version text. The answer is on its way before the question.
+            assert Native.write(peer, oc.core.encode_frame(oc.core.FRAME_VERSION, b"macrodeck 1"), 1000u64) == 0
+            assert link.device_view()?.firmware_version()? == "macrodeck 1"
+            let ask = oc.core.encode_frame(oc.core.FRAME_ASK_VERSION, [])
+            assert read_fd(peer, ask.len()) == ask
+
+            // The device closes the connection.
+            Native.close(peer)
+            assert link.next_event(2000u64)? == .Disconnected
+            assert !link.is_connected()
+        }
+    }
+}

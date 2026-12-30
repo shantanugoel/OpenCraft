@@ -43,6 +43,7 @@ test "the flag for no device and HidTransport.Disabled block hardware access" {
             usage_page: 0xffa0u16,
             interface: 0,
             path: "/dev/null",
+            stream_model: .None,
         }
         let opened = try { oc.core.HidTransport.open(dummy)? }
         let blocked = match move opened {
@@ -189,5 +190,24 @@ test "the start at login tells why it cannot change" {
         std.sys.Fs.remove(agents)?
         assert set_login_start(true, .Some(agents.clone()), .Some("/Applications/a")).is_none()
         assert login_state(.Some(agents), .Some("/Applications/a"))
+    }
+}
+
+test "a model on a stream gets its address from its variable or from its descriptor" {
+    // No variable: the default address of the model. A start from the Finder or at login has
+    // no variable.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h")])?) } {
+        let d = stream_devices_from_env()
+        assert d.seats.len() == 1u64
+        assert d.seats[0].descriptor.model == "macrodeck"
+        assert d.seats[0].address_text == "serial"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENCRAFT_MACRODECK", "127.0.0.1:7421")])?) } {
+        let d = stream_devices_from_env()
+        assert d.seats.len() == 1u64
+        assert d.seats[0].address_text == "127.0.0.1:7421"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENCRAFT_MACRODECK", "off")])?) } {
+        assert stream_devices_from_env().seats.len() == 0u64
     }
 }

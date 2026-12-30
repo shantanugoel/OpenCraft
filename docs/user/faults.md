@@ -185,6 +185,7 @@ Remove all personal data first. See [The log file](background.md#the-log-file).
 |---|---|
 | VSD StreamDock N4 Pro (VSDinside) | Supported. Tested on the device. |
 | Mirabox StreamDock N4 Pro, Mirabox StreamDock N4 Pro E | OpenCraft knows these models, because they have the same layout. Nobody tested them. |
+| Macrodeck | A pad that its maker built. It is not a product. OpenCraft finds the pad on USB with no setting. It opens a serial port only if the name of the port has the text `MACRODECK`. The environment variable `OPENCRAFT_MACRODECK` gives a different address at the start of OpenCraft, for example the address of the simulator of the pad. Its value `off` stops the search for the pad. Tested on one pad and with the simulator of the pad, with an earlier build. The window shows the pad with the body of the N4 Pro. The forms of the address are in [decision 0048](../decisions/0048-device-model-on-a-stream-of-bytes.md#2-the-address). |
 
 The Mac and the macOS version that OpenCraft needs are in
 [What you need](install.md#what-you-need).

@@ -27,6 +27,9 @@ pub linear struct LiveApp {
     dirty: bool,
     opens_window: bool,
     quits: bool,
+    /// The devices on streams of bytes. `live_tick` provides their layer with it, as
+    /// `run_cli_or_app` does. `.None`: the application looks for no such device.
+    streams: Option<oc.core.StreamBox>,
 }
 
 fn LiveApp.new(
@@ -55,6 +58,7 @@ fn LiveApp.new(
         dirty: true,
         opens_window: false,
         quits: false,
+        streams: .None,
     }
 }
 
@@ -79,6 +83,11 @@ fn LiveApp.tick(mut a: LiveApp, now_ns: u64) needs {
     oc.sys.Native,
 } {
     if !a.no_device { a.eng.poll(0u64) }
+    // A device on a stream can send notes for the log.
+    if a.streams is .Some(streams) {
+        let notes = streams.with { s => s.take_notes() }
+        for note in notes { log("A note from the device ${note}") }
+    }
     let has_news = a.show_engine_events(now_ns)
     loop {
         match a.requests.try_recv() {
@@ -400,6 +409,16 @@ pub fn live_tick(box_id: u64) {
         let now_ns = oc.core.SleepClock.now_ns()
         if a.no_device {
             provide { HidTransport.Disabled } { a.tick(now_ns) }
+        } else if a.streams is .Some(streams) {
+            // The same layers as in `main` and `run_cli_or_app`.
+            provide {
+                oc.hid.HidTransport.Live,
+                oc.stream.Native,
+                oc.stream.ByteStream.Live,
+                oc.core.HidTransport.WithStreams(streams),
+            } {
+                a.tick(now_ns)
+            }
         } else {
             provide { oc.hid.HidTransport.Live } { a.tick(now_ns) }
         }

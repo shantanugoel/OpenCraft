@@ -1,6 +1,6 @@
 namespace oc.core
 
-/// A HID interface discovered on the bus.
+/// A HID interface discovered on the bus, or a device that answered on a stream of bytes.
 @derive(Eq, Show)
 pub struct Found {
     pub vid: u16,
@@ -10,16 +10,23 @@ pub struct Found {
     pub usage_page: u16,
     pub interface: i32,
     pub path: str,
+    /// `.Some(model)`: not a HID interface, but a device of `model` on a stream of bytes.
+    /// See `HidTransport.WithStreams`.
+    pub stream_model: Option<str>,
 }
 
-/// True if this interface advertises a known StreamDock vendor usage page.
+/// True if this interface advertises a known StreamDock vendor usage page. A device on a
+/// stream has no other interface.
 pub fn Found.is_vendor_interface(f: Found) -> bool {
-    is_vendor_usage_page(f.usage_page)
+    f.stream_model.is_some() || is_vendor_usage_page(f.usage_page)
 }
 
-/// Known descriptor for this device's VID/PID, if any.
+/// Known descriptor for this device's VID/PID, or for its model on a stream, if any.
 pub fn Found.descriptor(f: Found) -> Option<Descriptor> {
-    find_descriptor(f.vid, f.pid)
+    match f.stream_model {
+        .Some(model) => find_stream_descriptor(model),
+        .None => find_descriptor(f.vid, f.pid),
+    }
 }
 
 /// Verify this entry may be opened (known model + vendor usage page ONLY).
