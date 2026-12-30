@@ -243,7 +243,7 @@ test "an application from the Finder gives the action, the title and the image" 
 test "the point of a drop gives the key that is drawn there" {
     let s = make_sample_state()
     let .Some(layout) = s.layout.clone() else { assert false; return }
-    let rig = deck_rig(s.theme_mode)
+    let rig = deck_rig(s.theme_mode, s.rig_shape())
     let z = studio_of(s, WINDOW_WIDTH, WINDOW_HEIGHT)
     for sl in layout.surfaces {
         let .Some(slot) = surface_slot(layout, sl.id, rig) else { continue }

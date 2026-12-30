@@ -145,8 +145,7 @@ priv fn shade(what: Subject, rig: DeckRig, mode: ThemeMode, x: f32, y: f32) -> P
 
 /// Paint `w * h` straight-alpha pixels, with one row in each parallel task. `grit` is the noise
 /// in steps of 1/255: it hides the bands of a slow gradient.
-priv fn paint(what: Subject, mode: ThemeMode, w: u32, h: u32, grit: f32) -> image.Image needs { std.tasks.Tasks } {
-    let rig = deck_rig(mode)
+priv fn paint(what: Subject, rig: DeckRig, mode: ThemeMode, w: u32, h: u32, grit: f32) -> image.Image needs { std.tasks.Tasks } {
     let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
     std.tasks.par_for_chunks_mut(mut px, w.to_u64() * 4u64, |row, mut out| {
         let y = row.to_f32() + 0.5
@@ -264,13 +263,9 @@ priv fn keycap(under: Paint, row: KeyRow, mode: ThemeMode, lx: f32, ly: f32, tin
 
 // --- Glass touch bar -----------------------------------------------------------------------
 
-pub const RIG_PANELS: u64 = 4u64
-pub const RIG_COLUMNS: u64 = 5u64
-pub const RIG_KNOBS: u64 = 4u64
-
 priv fn glass_slab(rig: DeckRig) -> Slab {
     let row = rig.bar
-    Slab { hw: row.pitch * RIG_PANELS.to_f32() * 0.5, y0: row.y, y1: row.y + row.h - row.wall, r: row.face_r }
+    Slab { hw: row.pitch * rig.shape.panels.to_f32() * 0.5, y0: row.y, y1: row.y + row.h - row.wall, r: row.face_r }
 }
 
 /// Strength of the white light that the glass reflects at a point.
@@ -318,9 +313,10 @@ priv fn glass_bar(under: Paint, rig: DeckRig, mode: ThemeMode, u: f32, y: f32) -
     let bright = unit(-ny) * (0.40 + 0.45 * bell(x + 0.25, 0.42)) + unit(ny) * 0.16 + std.f32.abs(nx) * 0.22
     let c = mix(c, tone(0xf4faffu32), rim * unit(bright))
     // Fine dividers that fade at both ends, engraved behind the glass.
-    let cell = u / row.pitch + RIG_PANELS.to_f32() * 0.5
+    let panels = rig.shape.panels.to_f32()
+    let cell = u / row.pitch + panels * 0.5
     let nearest = std.f32.round(cell)
-    let is_divider = nearest > 0.5 && nearest < RIG_PANELS.to_f32() - 0.5
+    let is_divider = nearest > 0.5 && nearest < panels - 0.5
     let off = (cell - nearest) * row.pitch
     let fade = ease(0.10, 0.34, v) * (1.0 - ease(0.66, 0.90, v))
     let c = if is_divider { mix(c, tone(0xc9d8e6u32), cover(std.f32.abs(off) - 0.3, RIG_PX) * fade * 0.34) } else { c }
@@ -401,8 +397,8 @@ priv fn groove(under: Paint, rig: DeckRig, mode: ThemeMode, u: f32, y: f32) -> P
 priv fn knob_cast(under: Paint, rig: DeckRig, mode: ThemeMode, u: f32, y: f32) -> Paint {
     if y < rig.knob_y - 40.0 || y > rig.knob_y + 80.0 { return under }
     let p = under
-    for i in 0u64..RIG_KNOBS {
-        let dx = u - row_center(i, RIG_KNOBS, rig.knob_pitch)
+    for i in 0u64..rig.shape.knobs {
+        let dx = u - row_center(i, rig.shape.knobs, rig.knob_pitch)
         if std.f32.abs(dx) > rig.knob_pitch * 0.6 { continue }
         let foot = rig.knob_y + rig.knob_drop
         match mode {
@@ -502,21 +498,22 @@ priv fn deck_paint(rig: DeckRig, mode: ThemeMode, dx: f32, y: f32) -> Paint {
 
     if pocket_sd < 1.0 {
         p = over(p, pocket_tone(mode, pocket, u, y, -pocket_sd), cover(pocket_sd, RIG_PX))
-        for r in 0u64..2u64 {
+        for r in 0u64..rig.shape.rows {
             let row = rig.row(r, false)
             if y < row.y - 12.0 || y > row.y + row.h + 14.0 { continue }
-            for k in 0u64..RIG_COLUMNS {
-                p = keycap(p, row, mode, u - row_center(k, RIG_COLUMNS, row.pitch), y - row.y, .None)
+            for k in 0u64..rig.shape.columns {
+                p = keycap(p, row, mode, u - row_center(k, rig.shape.columns, row.pitch), y - row.y, .None)
             }
         }
-        return glass_bar(p, rig, mode, u, y)
+        return if rig.shape.panels > 0u64 { glass_bar(p, rig, mode, u, y) } else { p }
     }
     let p = knob_cast(p, rig, mode, u, y)
-    groove(p, rig, mode, u, y)
+    if rig.shape.strip { groove(p, rig, mode, u, y) } else { p }
 }
 
-pub fn paint_deck(mode: ThemeMode) -> image.Image needs { std.tasks.Tasks } {
-    paint(.Deck, mode, (RIG_W * RIG_PX).to_u32(), (RIG_H * RIG_PX).to_u32(), 2.4)
+/// The picture of the deck of a model with the shape `shape`, with blank keys.
+pub fn paint_deck(mode: ThemeMode, shape: RigShape) -> image.Image needs { std.tasks.Tasks } {
+    paint(.Deck, deck_rig(mode, shape), mode, (RIG_W * RIG_PX).to_u32(), (RIG_H * RIG_PX).to_u32(), 2.4)
 }
 
 // --- Knob ----------------------------------------------------------------------------------
@@ -581,7 +578,7 @@ priv fn knob_paint(rig: DeckRig, mode: ThemeMode, lit: bool, x: f32, y: f32) -> 
 }
 
 pub fn paint_knob(mode: ThemeMode, lit: bool) -> image.Image needs { std.tasks.Tasks } {
-    paint(.Knob { lit }, mode, (KNOB_BOX_W * KNOB_PX).to_u32(), (KNOB_BOX_H * KNOB_PX).to_u32(), 1.0)
+    paint(.Knob { lit }, deck_rig(mode, RIG_REFERENCE), mode, (KNOB_BOX_W * KNOB_PX).to_u32(), (KNOB_BOX_H * KNOB_PX).to_u32(), 1.0)
 }
 
 // --- Surface of one key or panel -----------------------------------------------------------
@@ -686,8 +683,7 @@ priv fn section_light(under: Paint, g: Slab, row: KeyRow, glow: Tone, lx: f32, u
 
 /// Compose the texture of one key or panel: its own colour, its artwork and its marks.
 /// The blank key is part of the deck texture, so a plain key only adds ink.
-pub fn paint_surface(slot: SurfaceSlot, mode: ThemeMode, face: view oc.engine.FacePreview, look: SurfaceLook) -> image.Image {
-    let rig = deck_rig(mode)
+pub fn paint_surface(slot: SurfaceSlot, rig: DeckRig, mode: ThemeMode, face: view oc.engine.FacePreview, look: SurfaceLook) -> image.Image {
     let row = slot.row
     let (fx, fy, fw, fh) = slot.frame(rig)
     let art = face.layer
@@ -819,7 +815,7 @@ priv fn preview_paint(mode: ThemeMode, x: f32, y: f32) -> Paint {
 
 pub fn paint_preview_tile(mode: ThemeMode) -> image.Image needs { std.tasks.Tasks } {
     let side = (PREVIEW_TILE * PREVIEW_PX).to_u32()
-    paint(.PreviewTile, mode, side, side, 1.6)
+    paint(.PreviewTile, deck_rig(mode, RIG_REFERENCE), mode, side, side, 1.6)
 }
 
 // --- Backdrop ------------------------------------------------------------------------------
@@ -898,5 +894,5 @@ priv fn backdrop_paint(mode: ThemeMode, dx: f32, y: f32) -> Paint {
 }
 
 pub fn paint_backdrop(mode: ThemeMode) -> image.Image needs { std.tasks.Tasks } {
-    paint(.Backdrop, mode, (BACKDROP_W * BACKDROP_PX).to_u32(), (BACKDROP_H * BACKDROP_PX).to_u32(), 1.6)
+    paint(.Backdrop, deck_rig(mode, RIG_REFERENCE), mode, (BACKDROP_W * BACKDROP_PX).to_u32(), (BACKDROP_H * BACKDROP_PX).to_u32(), 1.6)
 }

@@ -15,6 +15,10 @@ example in each step is the VSD N4 Pro. Its facts are in
 - **Designed, with no test.** The descriptor holds all data of a model
   (rule 4). The Rust version of OpenCraft had a second test model that proved
   this. The Blood version has no such test.
+- **Tested with layouts that no model has.** The window paints the body for
+  the numbers of the keys, the bar panels, and the knobs of the layout
+  ([decision 0046](decisions/0046-drawn-controller-follows-the-layout.md)).
+  The window tests place and click each control of such layouts.
 - **Not proven.** No second real device was ever connected to OpenCraft. The
   descriptors for `0x5548:0x1008` and `0x5548:0x1021` are not tested on
   hardware. A real device can need a protocol detail that the N4 Pro does not
@@ -309,6 +313,7 @@ tests do not find them. Each limit has an issue, or it says when to make one.
 | Limit | Where | Issue |
 |---|---|---|
 | The window puts each knob in one row below the display. The descriptor has no place of a knob relative to the display. | `pkg/app/deck_rig.blood` | Make an issue if a model has a knob that is not below the display. Measure the place first, and write it in `docs/kb/`. |
+| The window paints the keys in rows of the same length, the bar panels in one row below the keys, and the knobs in one row. The picture has room for the body of the N4 Pro and for a smaller body. | `pkg/app/deck_rig.blood`, [decision 0046](decisions/0046-drawn-controller-follows-the-layout.md) | Make an issue if a model has rows of different lengths, a different arrangement, or more columns or more rows than the picture has room for |
 | Only protocol version 3 (512 bytes in, 1024 bytes out) is known. A device with other report sizes possibly has other commands and another report format. | `pkg/core/protocol.blood`, `events.blood` | Make an issue with the sizes of step 1 |
 | A surface can turn by 0° or 180° only. | `Rotation` in `pkg/core/device.blood` | Make an issue if a device needs a different turn |
 | The JPEG quality (90 for a slot image, 60 for the background) and the largest slot image come from the N4 Pro. A larger surface can give a slot image that the device does not show. | `pkg/core/image.blood`, [decision 0007](decisions/0007-jpeg-for-key-faces-and-bar-panels.md) | Make an issue if the check in step 3, item 5, fails |

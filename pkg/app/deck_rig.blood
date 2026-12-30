@@ -15,6 +15,52 @@ pub const KNOB_BOX_W: f32 = 80.0
 pub const KNOB_BOX_H: f32 = 80.0
 pub const KNOB_CAP_Y: f32 = 31.0
 
+/// What the drawn controller has: the numbers of its parts. They come from the layout of the
+/// model (`rig_shape`), so the painter and the canvas have no check for a model.
+@derive(Copy, Eq, Show)
+pub struct RigShape {
+    /// Keys in the longest row of keys.
+    columns: u64,
+    /// Rows of keys.
+    rows: u64,
+    /// Panels of the touch bar. 0: the model has no touch bar.
+    panels: u64,
+    knobs: u64,
+    /// The model has the touch area for swipes: the groove below the knobs.
+    strip: bool,
+}
+
+/// The shape that the two rigs below are drawn for. `deck_rig` fits them to a different shape.
+pub const RIG_REFERENCE: RigShape = RigShape { columns: 5u64, rows: 2u64, panels: 4u64, knobs: 4u64, strip: true }
+
+/// The shape of the model with this layout.
+pub fn rig_shape(layout: oc.engine.DeviceLayout) -> RigShape {
+    let row_ys: Vec<u16> = []
+    let row_counts: Vec<u64> = []
+    let panels = 0u64
+    for sl in layout.surfaces {
+        if sl.id.kind == .BarPanel { panels += 1u64 }
+        if sl.id.kind != .KeyFace { continue }
+        let at: Option<u64> = for i in 0u64..row_ys.len() { if row_ys[i] == sl.y { break .Some(i) } } else { .None }
+        match at {
+            .Some(i) => row_counts[i] += 1u64,
+            .None => {
+                row_ys.push(sl.y)
+                row_counts.push(1u64)
+            },
+        }
+    }
+    let columns = 1u64
+    for n in row_counts { columns = std.num.max(columns, n) }
+    let knobs = 0u64
+    let strip = false
+    for c in layout.controls {
+        if c.id.kind == .Knob { knobs += 1u64 }
+        if c.id.kind == .TouchBar { strip = true }
+    }
+    RigShape { columns, rows: std.num.max(row_ys.len(), 1u64), panels, knobs, strip }
+}
+
 /// Placement and body shape of one row of keys.
 @derive(Copy)
 pub struct KeyRow {
@@ -37,6 +83,8 @@ pub struct KeyRow {
 
 @derive(Copy)
 pub struct DeckRig {
+    /// The numbers of the parts that this rig places.
+    shape: RigShape,
     /// Perspective: relative growth of the width for each unit of `y`.
     grow: f32,
     half_w: f32,
@@ -84,14 +132,80 @@ pub fn row_center(i: u64, n: u64, pitch: f32) -> f32 {
 
 /// Row `i` of the display from the top; `is_bar` selects the touch bar below the keys.
 pub fn DeckRig.row(r: DeckRig, i: u64, is_bar: bool) -> KeyRow {
-    if is_bar { r.bar } else if i == 0u64 { r.key_top } else { r.key_bottom }
+    if is_bar {
+        r.bar
+    } else if i == 0u64 {
+        r.key_top
+    } else if i == 1u64 {
+        r.key_bottom
+    } else {
+        // Each row below the second one is one more step down.
+        KeyRow { y: r.key_bottom.y + (i - 1u64).to_f32() * (r.key_bottom.y - r.key_top.y), ..r.key_bottom }
+    }
 }
 
-pub fn deck_rig(mode: ThemeMode) -> DeckRig {
-    match mode {
+/// The rig of the appearance `mode` for a model with the shape `shape`.
+pub fn deck_rig(mode: ThemeMode, shape: RigShape) -> DeckRig {
+    let drawn = match mode {
         .Dark => nordic_slate_rig(),
         .Light => ceramic_silver_rig(),
     }
+    fitted(drawn, shape)
+}
+
+/// Width that the pocket of `r` needs for the keys and the touch bar of `shape`.
+priv fn content_width(r: DeckRig, shape: RigShape) -> f32 {
+    std.f32.max(shape.columns.to_f32() * r.key_top.pitch, shape.panels.to_f32() * r.bar.pitch)
+}
+
+/// The drawn rig `drawn`, with its parts placed for `shape`. The rig of its own shape comes
+/// back with no change. The sizes of a key, a panel and a knob stay: the body gets narrower or
+/// wider, and shorter or longer, around them.
+///
+/// The picture of the deck has the size `RIG_W` × `RIG_H`. A shape that needs a larger body
+/// than that does not fit; no model has such a shape.
+priv fn fitted(drawn: DeckRig, shape: RigShape) -> DeckRig {
+    let was = drawn.shape
+    if shape == was { return drawn }
+    let r = drawn
+    r.shape = shape
+
+    // Width. The pocket holds the longest row of keys or the touch bar. The face is wide
+    // enough for the pocket, for the groove, and for knobs whose rings do not touch.
+    let grow = (content_width(drawn, shape) - content_width(drawn, was)) * 0.5
+    r.pocket_half_w = drawn.pocket_half_w + grow
+    let knob_side = drawn.half_w - was.knobs.to_f32() * drawn.knob_pitch * 0.5
+    let ring_w = drawn.ring_rx * 2.0 + 8.0
+    let half_w = drawn.half_w + grow
+    let half_w = std.f32.max(half_w, knob_side + shape.knobs.to_f32() * ring_w * 0.5)
+    let half_w = if shape.strip { std.f32.max(half_w, drawn.groove_half_w + 2.0 * drawn.corner) } else { half_w }
+    r.half_w = half_w
+    if shape.knobs > 0u64 {
+        r.knob_pitch = std.f32.min(drawn.knob_pitch, (half_w - knob_side) * 2.0 / shape.knobs.to_f32())
+    }
+
+    // Height. Each part below a part that is not there moves up.
+    let row_step = drawn.key_bottom.y - drawn.key_top.y
+    let keys = (shape.rows.to_f32() - was.rows.to_f32()) * row_step
+    let bar = if shape.panels == 0u64 { (drawn.key_bottom.y + drawn.key_bottom.h) - (drawn.bar.y + drawn.bar.h) } else { 0.0 }
+    let groove_top = drawn.groove_y - drawn.groove_half_h
+    let knobs = if shape.knobs == 0u64 { (drawn.pocket_bottom + drawn.pocket_top - drawn.top) - groove_top } else { 0.0 }
+    let strip = if shape.strip { 0.0 } else { groove_top - drawn.front }
+    // The body stays in the middle of its picture.
+    let lift = -(keys + bar + knobs + strip) * 0.5
+    r.top = drawn.top + lift
+    r.pocket_top = drawn.pocket_top + lift
+    r.key_top = KeyRow { y: drawn.key_top.y + lift, ..drawn.key_top }
+    r.key_bottom = KeyRow { y: drawn.key_bottom.y + lift, ..drawn.key_bottom }
+    r.bar = KeyRow { y: drawn.bar.y + lift + keys, ..drawn.bar }
+    r.pocket_bottom = drawn.pocket_bottom + lift + keys + bar
+    r.knob_y = drawn.knob_y + lift + keys + bar
+    r.ring_y = drawn.ring_y + lift + keys + bar
+    r.label_y = drawn.label_y + lift + keys + bar
+    r.groove_y = drawn.groove_y + lift + keys + bar + knobs
+    r.front = drawn.front + lift + keys + bar + knobs + strip
+    r.base = drawn.base + lift + keys + bar + knobs + strip
+    r
 }
 
 priv fn nordic_slate_rig() -> DeckRig {
@@ -101,6 +215,7 @@ priv fn nordic_slate_rig() -> DeckRig {
         icon_cy: 25.0, label_cy: 47.5, icon_box: 32.0, label_pt: 10.6,
     }
     DeckRig {
+        shape: RIG_REFERENCE,
         grow: 0.00027, half_w: 260.3,
         top: 20.0, front: 426.0, base: 449.5, corner: 24.0,
         pocket_half_w: 241.0, pocket_top: 35.5, pocket_bottom: 286.5, pocket_corner: 19.0,
@@ -125,6 +240,7 @@ priv fn ceramic_silver_rig() -> DeckRig {
         icon_cy: 21.6, label_cy: 41.8, icon_box: 28.0, label_pt: 10.8,
     }
     DeckRig {
+        shape: RIG_REFERENCE,
         grow: 0.00029, half_w: 261.0,
         top: 38.0, front: 403.0, base: 431.5, corner: 28.0,
         pocket_half_w: 238.5, pocket_top: 55.2, pocket_bottom: 269.4, pocket_corner: 18.0,

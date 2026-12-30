@@ -273,7 +273,7 @@ pub fn draw_key_chip(mut v: ui.View<Msg>, s: ViewState, p: Palette, mode: ThemeM
 pub fn ViewState.control_at(s: ViewState, x: f32, y: f32) -> Option<oc.core.ControlId> {
     if s.surface_at(s.view_size.w, s.view_size.h, x, y) is .Some(sid) { return s.control_of_surface(sid) }
     let .Some(layout) = s.layout else { return .None }
-    let rig = deck_rig(s.theme_mode)
+    let rig = deck_rig(s.theme_mode, rig_shape(layout))
     let t = Stage { rig, z: studio_of(s, s.view_size.w, s.view_size.h) }
     let count = 0u64
     for c in layout.controls { if c.id.kind == .Knob { count += 1u64 } }
@@ -295,7 +295,7 @@ pub fn draw_canvas(mut v: ui.View<Msg>, s: ViewState, p: Palette, mode: ThemeMod
         }
         return
     }
-    let t = Stage { rig: deck_rig(mode), z }
+    let t = Stage { rig: deck_rig(mode, rig_shape(layout)), z }
     let rig = t.rig
     let f = z.f
     v.stack("canvas", ui.Box { w: .Fill, h: .Fill }) { mut v =>

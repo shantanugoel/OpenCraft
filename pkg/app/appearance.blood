@@ -250,7 +250,7 @@ priv fn ViewState.open_application_action(s: ViewState, path: str, bundle_id: st
 /// The key or panel at a point of the window.
 pub fn ViewState.surface_at(s: ViewState, width: f32, height: f32, x: f32, y: f32) -> Option<oc.core.SurfaceId> {
     let .Some(layout) = s.layout else { return .None }
-    let rig = deck_rig(s.theme_mode)
+    let rig = deck_rig(s.theme_mode, rig_shape(layout))
     let z = studio_of(s, width, height)
     let deck_y = (y - z.deck_y) / z.f
     for sl in layout.surfaces {

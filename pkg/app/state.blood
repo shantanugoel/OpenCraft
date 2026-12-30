@@ -143,6 +143,8 @@ pub struct SurfaceEntry {
 @derive(Copy)
 pub struct RigTextures {
     mode: Option<ThemeMode> = .None,
+    /// The shape of the model that `deck` shows.
+    shape: RigShape = RIG_REFERENCE,
     deck: u32 = 0u32,
     knob: u32 = 0u32,
     knob_lit: u32 = 0u32,
@@ -674,6 +676,15 @@ pub fn ViewState.first_key_control(s: ViewState) -> Option<oc.core.ControlId> {
             if l.controls.len() > 0u64 { .Some(l.controls[0u64].id) } else { .None }
         },
         .None => .None,
+    }
+}
+
+/// The shape of the drawn controller: that of the model of the layout. Before the first
+/// layout, it is the shape that the rigs are drawn for.
+pub fn ViewState.rig_shape(s: ViewState) -> RigShape {
+    match s.layout {
+        .Some(l) => rig_shape(l),
+        .None => RIG_REFERENCE,
     }
 }
 

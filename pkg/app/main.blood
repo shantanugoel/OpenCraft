@@ -201,21 +201,30 @@ priv fn upload_painted(mut sh: ui.Window, move img: image.Image) -> u32 needs { 
     id.raw
 }
 
-/// Upload the painted controller of the active appearance, and release the previous one.
+/// Upload the painted controller of the active appearance and of the model of the layout, and
+/// release the previous one. A different model with the same appearance paints only the deck.
 priv fn upload_rig_textures(mut s: ViewState, mut sh: ui.Window) needs { ui.WindowHost, std.tasks.Tasks, oc.sys.Native } {
     let mode = s.theme_mode
-    if s.rig_textures.mode == .Some(mode) { return }
+    let shape = s.rig_shape()
     let old = s.rig_textures
-    for id in [old.deck, old.knob, old.knob_lit, old.preview, old.backdrop] {
-        if id != 0u32 { sh.release_image(ui.ImageId { raw: id }) }
-    }
-    s.rig_textures = RigTextures {
-        mode: .Some(mode),
-        deck: upload_painted(mut sh, paint_deck(mode)),
-        knob: upload_painted(mut sh, paint_knob(mode, false)),
-        knob_lit: upload_painted(mut sh, paint_knob(mode, true)),
-        preview: upload_painted(mut sh, paint_preview_tile(mode)),
-        backdrop: upload_painted(mut sh, paint_backdrop(mode)),
+    if old.mode == .Some(mode) && old.shape == shape { return }
+    if old.mode == .Some(mode) {
+        if old.deck != 0u32 { sh.release_image(ui.ImageId { raw: old.deck }) }
+        s.rig_textures.deck = upload_painted(mut sh, paint_deck(mode, shape))
+        s.rig_textures.shape = shape
+    } else {
+        for id in [old.deck, old.knob, old.knob_lit, old.preview, old.backdrop] {
+            if id != 0u32 { sh.release_image(ui.ImageId { raw: id }) }
+        }
+        s.rig_textures = RigTextures {
+            mode: .Some(mode),
+            shape,
+            deck: upload_painted(mut sh, paint_deck(mode, shape)),
+            knob: upload_painted(mut sh, paint_knob(mode, false)),
+            knob_lit: upload_painted(mut sh, paint_knob(mode, true)),
+            preview: upload_painted(mut sh, paint_preview_tile(mode)),
+            backdrop: upload_painted(mut sh, paint_backdrop(mode)),
+        }
     }
     for i in 0u64..s.surfaces.len() { s.surfaces[i].dirty = true }
 }
@@ -288,7 +297,7 @@ priv fn upload_dirty_textures(
     mut sh: ui.Window,
 ) -> bool needs { std.sys.Fs, oc.engine.TextRenderer, ui.WindowHost } {
     let mode = s.theme_mode
-    let rig = deck_rig(mode)
+    let rig = deck_rig(mode, s.rig_shape())
     let p = palette_for(mode)
     let changed = upload_preview_icon(mut s, mut eng, mut sh)
     for i in 0u64..s.surfaces.len() {
@@ -306,7 +315,7 @@ priv fn upload_dirty_textures(
             stroke: if slot.is_bar { "1.35" } else if mode == .Dark { "1.3" } else { "1.15" },
             outline: mode == .Light || slot.is_bar,
         })
-        let img = paint_surface(slot, mode, face, look)
+        let img = paint_surface(slot, rig, mode, face, look)
         let prev = match s.surfaces[i].texture {
             .Some(t) => ui.ImageId { raw: t.id },
             .None => ui.ImageId.none(),
