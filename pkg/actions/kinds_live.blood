@@ -1,0 +1,43 @@
+namespace oc.actions
+
+// The action "Key from a program": a live key.
+//
+// A different program on the computer gives the text and the colour of the key, and it gets a
+// line when the user uses the key. The setting of the action is the name that the program uses
+// for the key. OpenCraft gives no meaning to a name.
+//
+// `ActionDispatcher` does not operate this kind. The handler with the socket for the programs
+// is `oc.programs.LiveKeys`. This file has the description and the read of the settings.
+
+pub const KIND_LIVE_KEY: str = "opencraft.live-key"
+
+priv const LIVE_KEY_NAME: str = "Key from a program"
+
+/// The description of the kind. The kind handles a long press: the programs then get `hold`
+/// and not `press`.
+pub fn desc_live_key() -> oc.engine.KindDescription {
+    let d = oc.engine.KindDescription.empty(KIND_LIVE_KEY, LIVE_KEY_NAME, GROUP_SYSTEM)
+    d.icon = .Some("plug")
+    d.handles_long_press = true
+    d.fields = [make_field("name", "Name", .Text)]
+    d
+}
+
+/// Read the settings: the name of the key, with no spaces at its start and its end. The error
+/// is the text for the user.
+///
+/// A name with no character is a problem. A name with a tab or a line break is a problem too:
+/// a tab is between two fields of a line of the protocol, and a line break ends the line.
+pub fn read_live_key_name(settings: [(str, oc.engine.Value)]) -> Result<str, str> {
+    let name: str = match setting_get(settings, "name") {
+        .Some(.Text(s)) => s.trim(),
+        _ => return .Err(setting_problem(KIND_LIVE_KEY, "name")),
+    }
+    if name.is_empty() {
+        return .Err(setting_problem(KIND_LIVE_KEY, "name"))
+    }
+    if name.contains("\t") || name.contains("\n") || name.contains("\r") {
+        return .Err("${LIVE_KEY_NAME}: remove the tab or the line break from the field \"Name\".")
+    }
+    .Ok(move name)
+}

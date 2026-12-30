@@ -155,7 +155,8 @@ pub fn expand_home_setting(path: str) -> str needs { std.sys.Env } {
     }
 }
 
-/// All 27 built-in action kinds. The library shows the groups in the order of their first kind.
+/// All 28 built-in action kinds. The library shows the groups in the order of their first kind.
+/// The last kind has a handler of its own: `ActionDispatcher` does not operate it.
 pub fn all_kind_descriptions() -> Vec<oc.engine.KindDescription> {
     [
         desc_open_application(),
@@ -185,6 +186,7 @@ pub fn all_kind_descriptions() -> Vec<oc.engine.KindDescription> {
         desc_knob_functions(),
         desc_timer(),
         desc_clock(),
+        desc_live_key(),
     ]
 }
 

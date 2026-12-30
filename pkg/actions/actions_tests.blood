@@ -78,9 +78,13 @@ test "arguments keep quotes, escapes, and text that is not ASCII" {
     assert split_arguments("a\u{3000}b\nc\\d e\\") == .Some(["a", "b", "c\\d", "e\\"])
 }
 
-test "all 27 built-in kinds are registered with unique IDs" {
+test "all 28 built-in kinds are registered with unique IDs" {
     let kinds = all_kind_descriptions()
-    assert kinds.len() == 27u64
+    assert kinds.len() == 28u64
+    // The dispatcher operates each kind but the key from a program.
+    let own = ActionDispatcher.kinds()
+    assert own.len() == 27u64
+    for d in own { assert d.kind != KIND_LIVE_KEY }
     for i in 0u64..kinds.len() {
         assert !kinds[i].kind.is_empty()
         assert !kinds[i].name.is_empty()
@@ -387,7 +391,7 @@ test "the kinds have the order of the library, and each problem names the field 
         let is_known = for g in groups { if g == d.group { break true } } else { false }
         if !is_known { groups.push(d.group.clone()) }
     }
-    assert std.text.join(order, " ") == "open-application quit-application open-url shell-command hotkey hold-hotkey type-text media-key mouse mac-function volume screen-off device-brightness microphone-mute sound-output play-sound stop-sound page profile open-folder close-folder toggle sequence cycle knob-functions timer clock"
+    assert std.text.join(order, " ") == "open-application quit-application open-url shell-command hotkey hold-hotkey type-text media-key mouse mac-function volume screen-off device-brightness microphone-mute sound-output play-sound stop-sound page profile open-folder close-folder toggle sequence cycle knob-functions timer clock live-key"
     assert groups == ["System", "Media", "Device", "Navigation", "Logic"]
 
     assert setting_problem(KIND_VOLUME, "step") == "Sound volume: set the field \"Step\" to a number from 1 to 25."
@@ -833,4 +837,29 @@ test "end-to-end Engine and ActionDispatcher integration" {
             let _ = eng.finish()
         }
     }
+}
+
+test "key from a program: the description and the name" {
+    let d = desc_live_key()
+    assert d.kind == "opencraft.live-key"
+    assert d.name == "Key from a program"
+    assert d.group == GROUP_SYSTEM
+    assert d.icon == .Some("plug")
+    // A long press of the key is `hold` for the programs.
+    assert d.handles_long_press
+    assert !d.receives_release
+    assert d.fields.len() == 1u64
+    assert d.fields[0].key == "name"
+    assert d.fields[0].label == "Name"
+    assert d.fields[0].default.is_none()
+    assert is_known_kind(KIND_LIVE_KEY)
+
+    assert read_live_key_name([("name", .Text("  build:1 "))]) == .Ok("build:1")
+    assert read_live_key_name([("name", .Text("build status"))]) == .Ok("build status")
+    assert read_live_key_name([]) == .Err("Key from a program: type a value in the field \"Name\".")
+    assert read_live_key_name([("name", .Text("   "))]) == .Err(setting_problem(KIND_LIVE_KEY, "name"))
+    assert read_live_key_name([("name", .Boolean(true))]) == .Err(setting_problem(KIND_LIVE_KEY, "name"))
+    assert read_live_key_name([("name", .Text("a\tb"))]) ==
+        .Err("Key from a program: remove the tab or the line break from the field \"Name\".")
+    assert read_live_key_name([("name", .Text("a\nb"))]) is .Err(_)
 }

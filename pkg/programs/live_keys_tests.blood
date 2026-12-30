@@ -1,0 +1,510 @@
+namespace oc.programs
+
+// These tests make sockets in a temporary directory. They open no device.
+
+priv fn key(number: u8) -> oc.engine.BindingId {
+    oc.engine.BindingId {
+        page: 0u64,
+        control: oc.core.ControlId.new(.Key, number),
+        gesture: .Press,
+        folder: .None,
+    }
+}
+
+priv fn action(name: str) -> oc.engine.Action {
+    let a = oc.engine.Action.new(oc.actions.KIND_LIVE_KEY.clone())
+    a.settings.push(("name", .Text(name.clone())))
+    a
+}
+
+priv fn label_only(text: str) -> oc.engine.Feedback {
+    let f = oc.engine.Feedback.empty()
+    f.label = .Some(text.clone())
+    f
+}
+
+priv fn appear(mut k: LiveKeys, binding: oc.engine.BindingId, name: str) -> Vec<oc.engine.Message> needs { std.sys.Unix, std.sys.Net } {
+    k.handle_request(.Appear { binding, action: action(name) })
+}
+
+priv fn shows(binding: oc.engine.BindingId, move feedback: Option<oc.engine.Feedback>) -> oc.engine.Message {
+    .Feedback { binding, feedback: move feedback }
+}
+
+test "the fields of a face line are optional, and a wrong value is absent" {
+    let full = oc.engine.Feedback.empty()
+    full.label = .Some("2 wait\nbuild")
+    full.fill = .Some(oc.engine.Color.rgb(0xD9u8, 0x77u8, 0x06u8))
+    full.level = .Some(40u8)
+    assert parse_program_line("face\tbuild:1\tlabel=2 wait\\nbuild\tfill=D97706\tlevel=40") ==
+        .Face { name: "build:1", face: .Some(full) }
+
+    // Each field alone.
+    assert parse_program_line("face\ta\tlabel=x") == .Face { name: "a", face: .Some(label_only("x")) }
+    let fill = oc.engine.Feedback.empty()
+    fill.fill = .Some(oc.engine.Color.rgb(0u8, 0xFFu8, 0x80u8))
+    assert parse_program_line("face\ta\tfill=00ff80") == .Face { name: "a", face: .Some(fill) }
+    let level = oc.engine.Feedback.empty()
+    level.level = .Some(0u8)
+    assert parse_program_line("face\ta\tlevel=0") == .Face { name: "a", face: .Some(level.clone()) }
+    level.level = .Some(100u8)
+    assert parse_program_line("face\ta\tlevel=100") == .Face { name: "a", face: .Some(level) }
+
+    // A value that is not correct makes that one field absent. The other fields apply.
+    for bad in ["level=101", "level=-1", "level=1.5", "level=", "level= 5", "level=0100",
+                "fill=12345", "fill=#12345", "fill=#123456", "fill=GGGGGG", "fill=", "label", "=", ""] {
+        assert parse_program_line("face\ta\tlabel=x\t${bad}") == .Face { name: "a", face: .Some(label_only("x")) }
+    }
+    // A field with a different name is ignored: a later field does not break this handler. The
+    // other fields of the line apply.
+    for other in ["pulse=1", "colour=red", "LABEL=y", "icon=plug"] {
+        assert parse_program_line("face\ta\t${other}\tlabel=x") == .Face { name: "a", face: .Some(label_only("x")) }
+        assert parse_program_line("face\ta\tlabel=x\t${other}") == .Face { name: "a", face: .Some(label_only("x")) }
+        assert parse_program_line("face\ta\t${other}") == .Face { name: "a", face: .None }
+    }
+    // The last field with a name applies. A value can have the character `=`.
+    assert parse_program_line("face\ta\tlabel=x\tlabel=a=b") == .Face { name: "a", face: .Some(label_only("a=b")) }
+
+    // A face with no part is the look of the profile, as `clear`.
+    assert parse_program_line("face\ta") == .Face { name: "a", face: .None }
+    assert parse_program_line("face\ta\tlabel=\tlevel=") == .Face { name: "a", face: .None }
+    assert parse_program_line("clear\ta") == .Face { name: "a", face: .None }
+    assert parse_program_line("clear\ta\tlabel=x") == .Face { name: "a", face: .None }
+
+    // The label keeps `LABEL_LIMIT` bytes at most, and it does not cut a character.
+    let long = "é".repeat(300u64)
+    let .Face { face: .Some(cut), .. } = parse_program_line("face\ta\tlabel=${long}") else { assert false; return }
+    assert cut.label == .Some("é".repeat(256u64))
+    let odd = "x${long}"
+    let .Face { face: .Some(cut_odd), .. } = parse_program_line("face\ta\tlabel=${odd}") else { assert false; return }
+    let .Some(kept) = cut_odd.label else { assert false; return }
+    assert kept.len() == 511u64
+    assert kept == "x${"é".repeat(255u64)}"
+}
+
+test "a line of a different form is ignored" {
+    for line in ["", "face", "clear", "face\t", "clear\t\tx", "FACE\ta\tlabel=x", "press\ta", "shown\ta",
+                 "hello", " face\ta", "face a label=x"] {
+        assert parse_program_line(line) == .Ignored
+    }
+}
+
+test "the path of the socket is the variable or a file in the temporary directory" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENCRAFT_LIVE_KEYS", "/x/keys.sock"), ("TMPDIR", "/t/")])?) } {
+        assert live_keys_socket_path() == "/x/keys.sock"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", "/t/u")])?) } {
+        assert live_keys_socket_path() == "/t/u/opencraft-live-keys.sock"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENCRAFT_LIVE_KEYS", ""), ("TMPDIR", "/t/u/")])?) } {
+        assert live_keys_socket_path() == "/t/u/opencraft-live-keys.sock"
+    }
+    provide { std.sys.Env.Empty } {
+        assert live_keys_socket_path() == "/tmp/opencraft-live-keys.sock"
+    }
+}
+
+test "the kind of the handler, and a handler with no socket" {
+    provide { std.sys.Host } {
+        let kinds = LiveKeys.kinds()
+        assert kinds.len() == 1u64
+        assert kinds[0].kind == "opencraft.live-key"
+
+        let k = LiveKeys.without_socket()
+        defer k.close()
+        assert k.socket_path() == ""
+        assert k.program_count() == 0u64
+        // The start and the Appear give no problem. The gesture does.
+        assert k.poll().is_empty()
+        assert appear(mut k, key(1u8), "a").is_empty()
+        assert k.handle_request(.Invoke { binding: key(1u8), action: action("a") }) ==
+            [.Problem("No program is connected for the key \"a\".")]
+        // The kind is always ready.
+        assert k.handle_request(.Resolve { kind: "opencraft.live-key" }) ==
+            [.Status { kind: "opencraft.live-key", status: .Ready }]
+        assert k.handle_request(.Choices { id: 7u64, action: action("a"), field: "name" }) ==
+            [.Choices { id: 7u64, options: [] }]
+    }
+}
+
+test "the socket is for the user only, and a file that is not a socket is a problem" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        {
+            let out: Vec<oc.engine.Message> = []
+            let k = LiveKeys.open(path, mut out)
+            defer k.close()
+            assert out.is_empty()
+            assert k.socket_path() == path
+            let st = std.sys.Fs.stat(path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+        // The socket file goes away with the handler.
+        assert !std.sys.Fs.exists(path)?
+
+        std.sys.write_text(path, "data")?
+        {
+            let out: Vec<oc.engine.Message> = []
+            let k = LiveKeys.open(path, mut out)
+            defer k.close()
+            assert out.len() == 1u64
+            let .Problem(text) = out[0] else { assert false; return }
+            assert text.starts_with("Cannot make the socket for the keys from a program at ${path}: ")
+            assert text.ends_with(". These keys do nothing.")
+            assert k.socket_path() == ""
+            // The handler operates with no socket.
+            assert k.handle_request(.Invoke { binding: key(1u8), action: action("a") }) ==
+                [.Problem("No program is connected for the key \"a\".")]
+        }
+        assert std.sys.Fs.read_text(path)? == "data"
+    }
+}
+
+test "a face line is the feedback of each visible binding with the name" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        // Two bindings have one name. A third has a different name.
+        assert appear(mut k, key(1u8), "status").is_empty()
+        assert appear(mut k, key(2u8), "status").is_empty()
+        assert appear(mut k, key(3u8), "other").is_empty()
+
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        program_send(p, "face\tstatus\tlabel=ok\tfill=16A34A\n")?
+        let ok = label_only("ok")
+        ok.fill = .Some(oc.engine.Color.rgb(0x16u8, 0xA3u8, 0x4Au8))
+        assert k.poll() == [shows(key(1u8), .Some(ok.clone())), shows(key(2u8), .Some(ok.clone()))]
+        // The same face again sends no message.
+        program_send(p, "face\tstatus\tfill=16A34A\tlabel=ok\n")?
+        assert k.poll().is_empty()
+        // A new face replaces the whole face: the fill is not there.
+        program_send(p, "face\tstatus\tlabel=2\n")?
+        let two = label_only("2")
+        assert k.poll() == [shows(key(1u8), .Some(two.clone())), shows(key(2u8), .Some(two.clone()))]
+        // Only the last face of one read goes out.
+        program_send(p, "face\tother\tlabel=a\nface\tother\tlabel=b\n")?
+        assert k.poll() == [shows(key(3u8), .Some(label_only("b")))]
+        // `clear` gives the look of the profile again.
+        program_send(p, "clear\tstatus\n")?
+        assert k.poll() == [shows(key(1u8), .None), shows(key(2u8), .None)]
+        program_send(p, "clear\tstatus\nclear\tnot there\n")?
+        assert k.poll().is_empty()
+    }
+}
+
+test "the face of a program goes away with the program" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        let _ = appear(mut k, key(1u8), "a")
+        let _ = appear(mut k, key(2u8), "b")
+
+        let stays = program_at(path)?
+        defer std.sys.Net.close_quiet(move stays)
+        program_send(stays, "face\tb\tlabel=stays\n")?
+        assert k.poll() == [shows(key(2u8), .Some(label_only("stays")))]
+        {
+            let goes = program_at(path)?
+            defer std.sys.Net.close_quiet(move goes)
+            program_send(goes, "face\ta\tlabel=goes\n")?
+            assert k.poll() == [shows(key(1u8), .Some(label_only("goes")))]
+            assert k.program_count() == 2u64
+        }
+        // The program stopped: its face goes away, and the face of the other program stays.
+        assert k.poll() == [shows(key(1u8), .None)]
+        assert k.program_count() == 1u64
+        assert k.poll().is_empty()
+
+        // The face of a name is that of the program that set it last.
+        {
+            let second = program_at(path)?
+            defer std.sys.Net.close_quiet(move second)
+            program_send(second, "face\tb\tlabel=second\n")?
+            assert k.poll() == [shows(key(2u8), .Some(label_only("second")))]
+        }
+        assert k.poll() == [shows(key(2u8), .None)]
+    }
+}
+
+test "a program gets the names and the gestures" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        let _ = appear(mut k, key(2u8), "zeta")
+        let _ = appear(mut k, key(1u8), "alpha")
+        let _ = appear(mut k, key(3u8), "zeta")
+
+        // A program that connects gets each visible name one time, in the sequence of the
+        // text.
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        assert k.poll().is_empty()
+        assert program_read(p) == "shown\talpha\nshown\tzeta\n"
+
+        // The first binding with a name, and the last one.
+        assert appear(mut k, key(4u8), "new").is_empty()
+        assert program_read(p) == "shown\tnew\n"
+        assert appear(mut k, key(5u8), "new").is_empty()
+        assert program_read(p) == ""
+        assert k.handle_request(.Disappear { binding: key(4u8) }).is_empty()
+        assert program_read(p) == ""
+        assert k.handle_request(.Disappear { binding: key(5u8) }).is_empty()
+        assert program_read(p) == "hidden\tnew\n"
+        assert k.handle_request(.Disappear { binding: key(5u8) }).is_empty()
+        assert program_read(p) == ""
+
+        // A binding that gets a different name.
+        assert appear(mut k, key(1u8), "beta").is_empty()
+        assert program_read(p) == "hidden\talpha\nshown\tbeta\n"
+        // Settings with no name are not a problem at the Appear. The binding is not visible.
+        assert k.handle_request(.Appear { binding: key(1u8), action: oc.engine.Action.new(oc.actions.KIND_LIVE_KEY.clone()) }).is_empty()
+        assert program_read(p) == "hidden\tbeta\n"
+
+        // The gestures. The name has no spaces at its start and its end.
+        assert k.handle_request(.Invoke { binding: key(2u8), action: action(" zeta ") }).is_empty()
+        assert k.handle_request(.LongPress { binding: key(2u8), action: action("zeta") }).is_empty()
+        // A name with no visible binding: an action inside a Sequence.
+        assert k.handle_request(.Invoke { binding: key(9u8), action: action("inner") }).is_empty()
+        assert program_read(p) == "press\tzeta\nhold\tzeta\npress\tinner\n"
+        // The other requests send no line.
+        assert k.handle_request(.HoldStart { binding: key(2u8), action: action("zeta") }).is_empty()
+        assert k.handle_request(.HoldEnd { binding: key(2u8) }).is_empty()
+        assert program_read(p) == ""
+    }
+}
+
+test "a face before the binding shows when the binding appears" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        program_send(p, "face\tlater\tlabel=ready\n")?
+        assert k.poll().is_empty()
+        assert appear(mut k, key(1u8), "later") == [shows(key(1u8), .Some(label_only("ready")))]
+        // After a page change, the binding appears again, and the engine has no feedback
+        // for it.
+        assert k.handle_request(.Disappear { binding: key(1u8) }).is_empty()
+        assert appear(mut k, key(1u8), "later") == [shows(key(1u8), .Some(label_only("ready")))]
+        // An Appear for a visible binding sends the face again too: the engine removed its
+        // feedback.
+        assert appear(mut k, key(1u8), "later") == [shows(key(1u8), .Some(label_only("ready")))]
+    }
+}
+
+test "a gesture with no program or no name is a problem" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        assert k.handle_request(.Invoke { binding: key(1u8), action: action("a") }) ==
+            [.Problem("No program is connected for the key \"a\".")]
+        assert k.handle_request(.LongPress { binding: key(1u8), action: action("a") }) ==
+            [.Problem("No program is connected for the key \"a\".")]
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        assert k.handle_request(.Invoke { binding: key(1u8), action: action("a") }).is_empty()
+        assert k.handle_request(.Invoke { binding: key(1u8), action: oc.engine.Action.new(oc.actions.KIND_LIVE_KEY.clone()) }) ==
+            [.Problem(oc.actions.setting_problem(oc.actions.KIND_LIVE_KEY, "name"))]
+        assert k.handle_request(.Invoke { binding: key(1u8), action: action("a\tb") }) ==
+            [.Problem("Key from a program: remove the tab or the line break from the field \"Name\".")]
+        assert program_read(p) == "press\ta\n"
+    }
+}
+
+test "a program that breaks a rule loses its faces" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        let _ = appear(mut k, key(1u8), "a")
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        program_send(p, "face\ta\tlabel=x\n")?
+        assert k.poll() == [shows(key(1u8), .Some(label_only("x")))]
+        // A line of the limit is correct.
+        let at_limit = "face\ta\tlabel=${"y".repeat(LIVE_LINE_LIMIT - 13u64)}"
+        assert at_limit.len() == LIVE_LINE_LIMIT
+        program_send(p, "${at_limit}\n")?
+        assert k.poll() == [shows(key(1u8), .Some(label_only("y".repeat(LABEL_LIMIT))))]
+        assert k.program_count() == 1u64
+        // One more byte drops the program, and its face goes away.
+        program_send(p, "${at_limit}y\n")?
+        assert k.poll() == [shows(key(1u8), .None)]
+        assert k.program_count() == 0u64
+        assert program_read(p).ends_with("<closed>")
+    }
+}
+
+test "the handler keeps a limited number of faces" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let out: Vec<oc.engine.Message> = []
+        let k = LiveKeys.open(path, mut out)
+        defer k.close()
+        let p = program_at(path)?
+        defer std.sys.Net.close_quiet(move p)
+        // More names than the limit, with no visible binding.
+        for part in 0u64..3u64 {
+            let lines = ""
+            for i in 0u64..100u64 {
+                lines = "${lines}face\tn${part * 100u64 + i}\tlabel=${part * 100u64 + i}\n"
+            }
+            program_send(p, lines)?
+            assert k.poll().is_empty()
+        }
+        // A name in the limit has its face. A name after the limit has none.
+        assert appear(mut k, key(1u8), "n255") == [shows(key(1u8), .Some(label_only("255")))]
+        assert appear(mut k, key(2u8), "n256").is_empty()
+        // A name with a visible binding always has room.
+        program_send(p, "face\tn256\tlabel=late\nface\tn299\tlabel=none\n")?
+        assert k.poll() == [shows(key(2u8), .Some(label_only("late")))]
+        assert appear(mut k, key(3u8), "n299").is_empty()
+        // A name that has a face can change it.
+        program_send(p, "face\tn0\tlabel=new\n")?
+        assert k.poll().is_empty()
+        assert appear(mut k, key(4u8), "n0") == [shows(key(4u8), .Some(label_only("new")))]
+        // `clear` makes room.
+        program_send(p, "clear\tn1\nclear\tn2\nface\tn299\tlabel=now\n")?
+        assert k.poll() == [shows(key(3u8), .Some(label_only("now")))]
+    }
+}
+
+priv fn drop_hid_state(move mu: std.sync.Mutex<oc.core.FakeHidState>) {
+    let _ = mu.into_inner()
+}
+
+priv fn drop_clock_state(move mu: std.sync.Mutex<oc.core.FakeClockState>) {
+    let _ = mu.into_inner()
+}
+
+/// Give each request of the engine to the handler, and each answer to the engine, as the
+/// application does.
+priv fn turn(
+    mut eng: oc.engine.Engine,
+    mut k: LiveKeys,
+    requests: std.sync.Channel<oc.engine.Request>,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, oc.core.HidTransport, oc.core.SleepClock, oc.engine.TextRenderer } {
+    loop {
+        match requests.try_recv() {
+            .Ok(req) => {
+                let replies = k.handle_request(move req)
+                for rep in move replies { eng.handler_message(move rep) }
+            },
+            .Err(_) => break,
+        }
+    }
+    let replies = k.poll()
+    for rep in move replies { eng.handler_message(move rep) }
+}
+
+/// The colour of the pixel at the top left of the last image of the surface in `events`.
+priv fn corner_of(events: [oc.engine.Event], surface: oc.core.SurfaceId) -> Option<[u8; 3]> {
+    let found: Option<[u8; 3]> = .None
+    for ev in events {
+        if ev is .Surface(state) && state.id == surface {
+            found = .Some(oc.core.get_rgb(state.image, 0u32, 0u32))
+        }
+    }
+    found
+}
+
+test "the engine, the handler, and a program: a face is on the surface, and a gesture is a line" {
+    provide { std.sys.Host } {
+        let profiles = std.r#test.TempDir.with_prefix("oc-live-")?
+        defer drop_dir(move profiles)
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("k.sock")?
+        let hid = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_state(move hid)
+        let clock = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clock_state(move clock)
+
+        provide { oc.core.HidTransport.Fake(hid), oc.core.SleepClock.Fake(clock), oc.engine.TextRenderer.Bitmap } {
+            let requests: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(64u64)
+            defer std.sync.Channel.release(move requests)
+            let port = oc.engine.HandlerPort.new(LiveKeys.kinds(), requests.sink())
+            let start: Vec<oc.engine.Message> = []
+            let k = LiveKeys.open(path, mut start)
+            defer k.close()
+            assert start.is_empty()
+            let eng = oc.engine.Engine.new(
+                oc.core.Link.new(),
+                oc.engine.ProfilesDir.new(profiles.path()),
+                oc.core.descriptors()[0],
+                oc.engine.IconSet.empty(),
+                [move port],
+            )
+            defer eng.finish()
+            // The engine knows the kind from the handler.
+            let knows = false
+            for ev in eng.drain_events() {
+                if ev is .Kinds(kinds) {
+                    for d in kinds {
+                        if d.kind == "opencraft.live-key" { knows = true }
+                    }
+                }
+            }
+            assert knows
+
+            let p = program_at(path)?
+            defer std.sys.Net.close_quiet(move p)
+            let key1 = oc.core.ControlId.new(.Key, 1u8)
+            let face1 = oc.core.SurfaceId.new(.KeyFace, 1u8)
+            let binding = eng.active_location().binding_id(key1, .Press)
+            assert eng.command(.SetBinding { binding, action: .Some(action("build")) })
+            turn(mut eng, mut k, requests)
+            assert program_read(p) == "shown\tbuild\n"
+            let _ = eng.drain_events()
+
+            // The face of the program is on the surface of the key.
+            program_send(p, "face\tbuild\tlabel=ok\tfill=16A34A\n")?
+            turn(mut eng, mut k, requests)
+            assert corner_of(eng.drain_events(), face1) == .Some([0x16u8, 0xA3u8, 0x4Au8])
+
+            // A gesture of the key is a line for the program.
+            assert eng.command(.TestAction { binding })
+            turn(mut eng, mut k, requests)
+            assert program_read(p) == "press\tbuild\n"
+            let _ = eng.drain_events()
+
+            // `clear` gives the look of the profile again: a key with no colour is black.
+            program_send(p, "clear\tbuild\n")?
+            turn(mut eng, mut k, requests)
+            assert corner_of(eng.drain_events(), face1) == .Some([0u8, 0u8, 0u8])
+
+            // The action goes away: the name is hidden.
+            assert eng.command(.SetBinding { binding, action: .None })
+            turn(mut eng, mut k, requests)
+            assert program_read(p) == "hidden\tbuild\n"
+        }
+    }
+}

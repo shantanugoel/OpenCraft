@@ -1,0 +1,398 @@
+namespace oc.programs
+
+// The handler of the live keys: the action "Key from a program".
+//
+// A live key is a binding whose text and colour come from a different program on the same
+// computer. The program connects to the socket of this handler. It says what the bindings with
+// a name show, and it gets a line when the user uses a binding with a name. The name is the
+// setting of the action. OpenCraft gives no meaning to a name: the program does.
+//
+// The socket
+//
+// The socket is that of `LineServer`: a Unix domain stream socket for the user only. Its path
+// is the value of the environment variable `LIVE_KEYS_VARIABLE`, or else
+// `LIVE_KEYS_SOCKET_NAME` in the directory for temporary files of the user. Any number of
+// programs can connect, up to `PROGRAM_LIMIT`. A line has `LIVE_LINE_LIMIT` bytes at most
+// before the line feed. A tab is between two fields of a line.
+//
+// From a program to the handler
+//
+// `NAME` is the name of a live key.
+//
+// - `face<TAB>NAME<TAB>field=value<TAB>field=value…`: what the bindings with that name show.
+//   Each field is optional:
+//   - `label`: the text. The two characters `\n` in the value are a line break. An empty value
+//     is no text.
+//   - `fill`: the fill colour, as 6 hexadecimal digits `RRGGBB`. An empty value is no fill.
+//   - `level`: a number from 0 to 100 for the level bar. An empty value is no bar.
+//
+//   The line replaces the whole face of the name: a field that the line does not have is not
+//   in the face. A field with a different name is ignored. A value that is not correct, for
+//   example a level of 101, makes that one field absent, and the other fields apply.
+// - `clear<TAB>NAME`: the bindings with that name show the look of the profile again.
+//
+// A line of a different form is ignored.
+//
+// From the handler to each program
+//
+// - `shown<TAB>NAME`: the first binding with that name is visible. A program that connects gets
+//   this line for each name that is visible then. Thus it knows the names.
+// - `hidden<TAB>NAME`: the last binding with that name is not visible.
+// - `press<TAB>NAME`: the user did the gesture of a binding with that name. The gesture can be
+//   a press of a key, a turn of a knob, or a touch: the line is the same.
+// - `hold<TAB>NAME`: the user held a key with that name for the time of a long press. The key
+//   then sends no `press`.
+//
+// The faces
+//
+// The face of a name is the last `face` line of any program. When the program that set a face
+// goes away, the handler removes that face: a program that stopped leaves no old status on a
+// key. The handler keeps the face of a name that has no visible binding, and shows it when a
+// binding with that name appears. It keeps the faces of `FACE_LIMIT` names at most, and
+// `LABEL_LIMIT` bytes of each label. A name with a visible binding always has room for its
+// face.
+//
+// No thread
+//
+// The handler has no thread and does not wait. The owner calls `LiveKeys.handle_request` for
+// each request of the engine, and `LiveKeys.poll` when a program can have sent bytes:
+// `LiveKeys.readables` gives the descriptors that are readable then. The two functions return
+// the messages for the engine. A Feedback message is there only when the face of a visible
+// binding is different from the feedback that the engine has.
+
+/// The environment variable with the path of the socket. With no value, the socket is
+/// `LIVE_KEYS_SOCKET_NAME` in the directory for temporary files of the user.
+pub const LIVE_KEYS_VARIABLE: str = "OPENCRAFT_LIVE_KEYS"
+
+/// The name of the socket file.
+pub const LIVE_KEYS_SOCKET_NAME: str = "opencraft-live-keys.sock"
+
+/// The longest line that the handler reads, in bytes, with no line feed.
+pub const LIVE_LINE_LIMIT: u64 = 4096u64
+
+/// The handler keeps the faces of this number of names. A name with a visible binding always
+/// has room for its face.
+pub const FACE_LIMIT: u64 = 256u64
+
+/// The handler keeps this number of bytes of the label of a face.
+pub const LABEL_LIMIT: u64 = 512u64
+
+/// The path of the socket: the value of `LIVE_KEYS_VARIABLE`, or else `LIVE_KEYS_SOCKET_NAME`
+/// in the directory for temporary files of the user.
+pub fn live_keys_socket_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(LIVE_KEYS_VARIABLE) {
+        .Some(path) => path,
+        .None => std.path.join(std.sys.temp_dir(), LIVE_KEYS_SOCKET_NAME),
+    }
+}
+
+/// One line of a program.
+@derive(Eq, Show)
+pub enum ProgramLine {
+    /// What the bindings with this name show. No face: the look of the profile, as after
+    /// `clear`.
+    Face { name: str, face: Option<oc.engine.Feedback> },
+    /// A line of a different form. The handler ignores it.
+    Ignored,
+}
+
+/// The label of a face: `value` with a line break for each `\n`, and `LABEL_LIMIT` bytes at
+/// most. An empty value is no label.
+priv fn face_label(value: str) -> Option<str> {
+    if value.is_empty() {
+        return .None
+    }
+    let label = value.replace("\\n", "\n")
+    if label.len() <= LABEL_LIMIT {
+        return .Some(move label)
+    }
+    // Do not cut a character: a byte `10xxxxxx` continues the character before it.
+    let end = LABEL_LIMIT
+    while end > 0u64 && (label.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    .Some(label[0u64..end].clone())
+}
+
+/// The fill colour of a face: 6 hexadecimal digits. A different value is no fill.
+priv fn face_fill(value: str) -> Option<oc.engine.Color> {
+    if value.len() != 6u64 || value.starts_with("#") {
+        return .None
+    }
+    oc.engine.Color.parse(value)
+}
+
+/// The level of a face: a number from 0 to 100. A different value is no level.
+priv fn face_level(value: str) -> Option<u8> {
+    if value.is_empty() || value.len() > 3u64 {
+        return .None
+    }
+    let level: u64 = 0u64
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        level = level * 10u64 + (b - 48u8).to_u64()
+    }
+    if level > 100u64 { .None } else { .Some(level.to_u8()) }
+}
+
+/// The face that the fields `field=value` give. `fields` are the fields of a `face` line after
+/// the name. `.None`: the face has no part.
+priv fn face_of(fields: [str]) -> Option<oc.engine.Feedback> {
+    let face = oc.engine.Feedback.empty()
+    for field in fields {
+        let pair = try { std.text.split_once(field, "=")? } catch { NotFound => continue }
+        match pair.before {
+            "label" => face.label = face_label(pair.after),
+            "fill" => face.fill = face_fill(pair.after),
+            "level" => face.level = face_level(pair.after),
+            _ => {},
+        }
+    }
+    if face == oc.engine.Feedback.empty() { .None } else { .Some(move face) }
+}
+
+/// Read one line of a program, with no line feed.
+pub fn parse_program_line(line: str) -> ProgramLine {
+    let parts = line.split("\t")
+    if parts.len() < 2u64 || parts[1].is_empty() {
+        return .Ignored
+    }
+    match parts[0] {
+        "face" => .Face { name: parts[1].clone(), face: face_of(parts[2u64..parts.len()]) },
+        "clear" => .Face { name: parts[1].clone(), face: .None },
+        _ => .Ignored,
+    }
+}
+
+/// One visible binding of the kind.
+priv struct ShownKey {
+    binding: oc.engine.BindingId,
+    name: str,
+    /// The feedback that the engine has for the binding. No message goes out for the same
+    /// feedback.
+    last: Option<oc.engine.Feedback>,
+}
+
+/// The face of a name, and the program that set it.
+priv struct NamedFace {
+    name: str,
+    face: oc.engine.Feedback,
+    program: u64,
+}
+
+/// The handler of the kind "Key from a program". See the top of this file.
+pub linear struct LiveKeys {
+    server: LineServer,
+    faces: Vec<NamedFace>,
+    /// The visible bindings of the kind, in the sequence in which they appeared.
+    shown: Vec<ShownKey>,
+}
+
+/// The descriptions of the kinds of this handler.
+pub fn LiveKeys.kinds() -> Vec<oc.engine.KindDescription> {
+    [oc.actions.desc_live_key()]
+}
+
+/// The handler with no socket. No program can connect: a live key then shows the look of the
+/// profile, and its gesture is a problem for the user.
+pub fn LiveKeys.without_socket() -> LiveKeys {
+    LiveKeys { server: LineServer.without_socket(), faces: [], shown: [] }
+}
+
+/// The handler with its socket at `path`. If it cannot make the socket, it puts one Problem
+/// in `out` and operates with no socket.
+pub fn LiveKeys.open(path: str, mut out: Vec<oc.engine.Message>) -> LiveKeys needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let opened = try { LineServer.open(path, LIVE_LINE_LIMIT)? }
+    match move opened {
+        .Ok(server) => LiveKeys { server: move server, faces: [], shown: [] },
+        .Err(e) => {
+            out.push(.Problem(
+                "Cannot make the socket for the keys from a program at ${path}: ${e.kind.message()}. These keys do nothing.",
+            ))
+            LiveKeys.without_socket()
+        },
+    }
+}
+
+/// Close the socket and each connection, and remove the socket file.
+pub fn LiveKeys.close(move k: LiveKeys) needs { std.sys.Fs, std.sys.Net } {
+    let LiveKeys { server, .. } = move k
+    server.close()
+}
+
+/// The path of the socket file. Empty: the handler has no socket.
+pub fn LiveKeys.socket_path(k: LiveKeys) -> str {
+    k.server.path()
+}
+
+/// The number of programs that are connected.
+pub fn LiveKeys.program_count(k: LiveKeys) -> u64 {
+    k.server.count()
+}
+
+/// The descriptors that are readable when `poll` has work. See `LineServer.readables`.
+pub fn LiveKeys.readables(k: LiveKeys) -> Vec<Readable> {
+    k.server.readables()
+}
+
+/// True if a visible binding has this name.
+priv fn LiveKeys.is_shown(k: LiveKeys, name: str) -> bool {
+    for s in k.shown {
+        if s.name == name { return true }
+    }
+    false
+}
+
+priv fn LiveKeys.face_index(k: LiveKeys, name: str) -> Option<u64> {
+    for i in 0u64..k.faces.len() {
+        if k.faces[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The binding is not visible. The engine removes its feedback.
+priv fn LiveKeys.disappear(mut k: LiveKeys, binding: oc.engine.BindingId) needs { std.sys.Net } {
+    for i in 0u64..k.shown.len() {
+        if k.shown[i].binding == binding {
+            if k.shown.try_remove(i) is .Some(gone) {
+                if !k.is_shown(gone.name) {
+                    let _ = k.server.send_all("hidden\t${gone.name}")
+                }
+            }
+            return
+        }
+    }
+}
+
+/// The user did the gesture of a binding: tell the programs `word` and the name. With no
+/// program, the user gets a problem.
+priv fn LiveKeys.used(mut k: LiveKeys, word: str, action: oc.engine.Action, mut out: Vec<oc.engine.Message>) needs { std.sys.Net } {
+    match oc.actions.read_live_key_name(action.settings) {
+        .Ok(name) => {
+            if k.server.send_all("${word}\t${name}") == 0u64 {
+                out.push(.Problem("No program is connected for the key \"${name}\"."))
+            }
+        },
+        .Err(text) => out.push(.Problem(move text)),
+    }
+}
+
+/// Do one line of the program `program`.
+priv fn LiveKeys.line(mut k: LiveKeys, program: u64, text: str) {
+    match parse_program_line(text) {
+        .Face { name, face: .Some(face) } => {
+            match k.face_index(name) {
+                .Some(i) => {
+                    k.faces[i].face = move face
+                    k.faces[i].program = program
+                },
+                .None => {
+                    // A name with a visible binding always has room. The names with no
+                    // visible binding have a limit.
+                    if k.is_shown(name) || k.faces.len() < FACE_LIMIT {
+                        k.faces.push(NamedFace { name: move name, face: move face, program })
+                    }
+                },
+            }
+        },
+        .Face { name, face: .None } => {
+            if k.face_index(name) is .Some(i) {
+                let _ = k.faces.try_remove(i)
+            }
+        },
+        .Ignored => {},
+    }
+}
+
+/// The names that are visible: each name one time, in the sequence of the text.
+priv fn LiveKeys.visible_names(k: LiveKeys) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in k.shown {
+        if !names.contains(s.name) {
+            names.push(s.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Do what occurred at the socket: take the programs that connected, do the lines that the
+/// programs sent, and remove the faces of the programs that went away.
+priv fn LiveKeys.take_socket(mut k: LiveKeys) needs { std.sys.Unix, std.sys.Net } {
+    for ev in k.server.poll() {
+        match ev {
+            .Joined { program } => {
+                // The program learns the names that are visible.
+                for name in k.visible_names() {
+                    if !k.server.send(program, "shown\t${name}") { break }
+                }
+            },
+            .Line { program, text } => k.line(program, text),
+            .Left { program } => {
+                // The faces of a program go away with the program.
+                k.faces.retain { f => f.program != program }
+            },
+        }
+    }
+}
+
+/// Put the feedback of each visible binding whose face is different from the feedback that
+/// the engine has in `out`. A binding with no face gets the message that removes its feedback.
+priv fn LiveKeys.show_faces(mut k: LiveKeys, mut out: Vec<oc.engine.Message>) {
+    for i in 0u64..k.shown.len() {
+        let face: Option<oc.engine.Feedback> = match k.face_index(k.shown[i].name) {
+            .Some(at) => .Some(k.faces[at].face.clone()),
+            .None => .None,
+        }
+        if face == k.shown[i].last {
+            continue
+        }
+        k.shown[i].last = face.clone()
+        out.push(.Feedback { binding: k.shown[i].binding, feedback: move face })
+    }
+}
+
+/// Do one request of the engine. Returns the messages for the engine.
+pub fn LiveKeys.handle_request(mut k: LiveKeys, move req: oc.engine.Request) -> Vec<oc.engine.Message> needs { std.sys.Unix, std.sys.Net } {
+    let out: Vec<oc.engine.Message> = []
+    // A program that connected before the gesture gets its line.
+    k.take_socket()
+    match move req {
+        .Appear { binding, action } => {
+            k.disappear(binding)
+            // Settings with no name are not a problem here: the user types the name after the
+            // action is on the control. The gesture of the binding gives the problem.
+            if oc.actions.read_live_key_name(action.settings) is .Ok(name) {
+                if !k.is_shown(name) {
+                    let _ = k.server.send_all("shown\t${name}")
+                }
+                k.shown.push(ShownKey { binding, name: move name, last: .None })
+            }
+        },
+        .Disappear { binding } => k.disappear(binding),
+        // An action inside a Sequence, a Toggle, an action cycle, or the multi-function knob
+        // sends `Invoke` with the binding of the outer action and no `Appear`. The programs
+        // get the line of the name. The binding is not a visible live key.
+        .Invoke { action, .. } => k.used("press", action, mut out),
+        .LongPress { action, .. } => k.used("hold", action, mut out),
+        // The kind is always ready, and it has no field with choices.
+        .Resolve { kind } => out.push(.Status { kind: move kind, status: .Ready }),
+        .Choices { id, .. } => out.push(.Choices { id, options: [] }),
+        _ => {},
+    }
+    // A program that did not take its line is gone now, and its faces with it.
+    k.take_socket()
+    k.show_faces(mut out)
+    out
+}
+
+/// Do what the programs sent. Returns the messages for the engine. The call does not wait.
+pub fn LiveKeys.poll(mut k: LiveKeys) -> Vec<oc.engine.Message> needs { std.sys.Unix, std.sys.Net } {
+    let out: Vec<oc.engine.Message> = []
+    k.take_socket()
+    k.show_faces(mut out)
+    out
+}

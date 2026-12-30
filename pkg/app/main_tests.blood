@@ -81,11 +81,15 @@ test "the device and its settings operate while macOS runs its own loop" {
         provide { HidTransport.Disabled, oc.hid.SleepClock.Live, oc.text.TextRenderer.CoreText, oc.sys.WallClock.Live, oc.sys.SystemHost.Live } {
             let requests: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(8u64)
             let port = oc.engine.HandlerPort.new(oc.actions.ActionDispatcher.kinds(), requests.sink())
+            let live_key_requests: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(8u64)
+            let live_key_port = oc.engine.HandlerPort.new(oc.programs.LiveKeys.kinds(), live_key_requests.sink())
             let link = oc.core.Link.new()
             let _stopped = try { link.stop()? }
             let app = LiveApp.new(
-                oc.engine.Engine.new(move link, oc.engine.ProfilesDir.new(dir.path()), oc.core.descriptors()[0u64], oc.engine.IconSet.empty(), [move port]),
+                oc.engine.Engine.new(move link, oc.engine.ProfilesDir.new(dir.path()), oc.core.descriptors()[0u64], oc.engine.IconSet.empty(), [move port, move live_key_port]),
                 move requests,
+                oc.programs.LiveKeys.without_socket(),
+                move live_key_requests,
                 ViewState.new(),
                 "",
                 "",
@@ -111,6 +115,94 @@ test "the device and its settings operate while macOS runs its own loop" {
             let shown = match app.state.device_settings { .Some(ds) => ds.brightness, .None => 0u8 }
             app.finish()
             assert shown == 45u8
+        }
+    }
+}
+
+/// All that a program at a socket can read now, as text.
+priv fn read_now(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.with_capacity(256u64)
+    while true {
+        match try { std.sys.Net.recv_upto(fd, mut got, 4096u64)? } {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => {},
+        }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "a key from a program shows its face and sends its gesture in the loop of the application" {
+    provide { std.sys.Host, oc.sys.Native, oc.hid.Native, oc.text.Native } {
+        let dir = std.r#test.TempDir.with_prefix("oc-app-keys-")?
+        defer { let _ = try { dir.close()? } }
+        // The path of a Unix socket must be short.
+        let sockets = std.r#test.TempDir.new_in("/private/tmp", "oc")?
+        defer { let _ = try { sockets.close()? } }
+        let path = sockets.join("k.sock")?
+        provide { HidTransport.Disabled, oc.hid.SleepClock.Live, oc.text.TextRenderer.CoreText, oc.sys.WallClock.Live, oc.sys.SystemHost.Live } {
+            let requests: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(8u64)
+            let port = oc.engine.HandlerPort.new(oc.actions.ActionDispatcher.kinds(), requests.sink())
+            let live_key_requests: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(8u64)
+            let live_key_port = oc.engine.HandlerPort.new(oc.programs.LiveKeys.kinds(), live_key_requests.sink())
+            let link = oc.core.Link.new()
+            let _stopped = try { link.stop()? }
+            let problems: Vec<oc.engine.Message> = []
+            let app = LiveApp.new(
+                oc.engine.Engine.new(move link, oc.engine.ProfilesDir.new(dir.path()), oc.core.descriptors()[0u64], oc.engine.IconSet.empty(), [move port, move live_key_port]),
+                move requests,
+                oc.programs.LiveKeys.open(path, mut problems),
+                move live_key_requests,
+                ViewState.new(),
+                "",
+                "",
+                dir.path(),
+                true,
+            )
+            app.state.follow_front = false
+            let _start = app.show_engine_events(1u64)
+            let has_socket = problems.is_empty() && app.live_keys.socket_path() == path
+
+            // The library has the kind of the second handler.
+            let in_library = for kd in app.state.kinds { if kd.kind == oc.actions.KIND_LIVE_KEY { break true } } else { false }
+
+            let binding = app.eng.active_location().binding_id(oc.core.ControlId.new(.Key, 1u8), .Press)
+            let action = oc.engine.Action.new(oc.actions.KIND_LIVE_KEY.clone())
+            action.settings.push(("name", .Text("build")))
+            let _set = app.eng.command(.SetBinding { binding, action: .Some(move action) })
+            app.tick(oc.core.SleepClock.now_ns())
+
+            // A program connects, gets the name, and gives the face.
+            let connected = try { std.sys.Unix.connect(path)? }
+            let lines = ""
+            let wants_turn = false
+            let fill: Option<[u8; 3]> = .None
+            if move connected is .Ok(program) {
+                let _ready = try { std.sys.Net.set_nonblocking(program, true)? }
+                app.tick(oc.core.SleepClock.now_ns())
+                lines = read_now(program)
+                let _sent = try { std.sys.Net.send(program, std.bytes.of_str("face\tbuild\tfill=16A34A\n"))? }
+                // One turn gives the face to the engine. The next turn gives the image to the window.
+                app.dirty = false
+                app.tick(oc.core.SleepClock.now_ns())
+                wants_turn = app.dirty
+                app.tick(oc.core.SleepClock.now_ns())
+                for entry in app.state.surfaces {
+                    if entry.id == oc.core.SurfaceId.new(.KeyFace, 1u8) { fill = .Some(oc.core.get_rgb(entry.state.image, 0u32, 0u32)) }
+                }
+                // A gesture of the key is a line for the program.
+                let _test = app.eng.command(.TestAction { binding })
+                app.tick(oc.core.SleepClock.now_ns())
+                lines = "${lines}${read_now(program)}"
+                std.sys.Net.close_quiet(move program)
+            }
+            app.finish()
+            assert has_socket
+            assert in_library
+            assert lines == "shown\tbuild\npress\tbuild\n"
+            assert wants_turn
+            assert fill == .Some([0x16u8, 0xA3u8, 0x4Au8])
+            // The socket file goes away with the application.
+            assert !std.sys.Fs.exists(path)?
         }
     }
 }

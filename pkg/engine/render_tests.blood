@@ -67,6 +67,7 @@ test "surface_image renders fill, icon, label, level bar, on frame, and crop" {
             other_level: .None,
             other_state: .None,
             step: .None,
+            fill: .None,
         }
         let on_img = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, set, .Some(fb), .None)
         assert oc.core.get_rgb(on_img, 0u32, 0u32) == [255u8, 255u8, 255u8]
@@ -140,5 +141,68 @@ test "the window preview keeps a chosen colour and leaves a neutral key to the a
         content.base.color = .Some(blue)
         let coloured = face_preview(place, content, LabelStyle.empty(), .None, .None, set, .None, page, look)
         assert coloured.fill == .Some(blue)
+    }
+}
+
+priv fn fill_feedback(fill: Option<Color>) -> Feedback {
+    let fb = Feedback.empty()
+    fb.fill = fill
+    fb
+}
+
+priv fn count_color(img: image.Image, c: Color) -> u64 {
+    let n: u64 = 0u64
+    for y in 0u32..img.h {
+        for x in 0u32..img.w {
+            if oc.core.get_rgb(img, x, y) == [c.r, c.g, c.b] { n += 1u64 }
+        }
+    }
+    n
+}
+
+test "a fill of the feedback replaces the fill colour of the surface" {
+    provide { TextRenderer.Bitmap } {
+        let sz = Size { width: 96u32, height: 96u32 }
+        let yellow = Color.rgb(250u8, 204u8, 21u8)
+        let red = Color.rgb(220u8, 38u8, 38u8)
+        let blue = Color.rgb(20u8, 40u8, 80u8)
+        let none = IconSet.empty()
+
+        // The fill replaces the colour of the profile.
+        let content = SurfaceContent.empty()
+        content.base.color = .Some(blue)
+        let img = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, none, .Some(fill_feedback(.Some(yellow))), .None)
+        assert count_color(img, yellow) == 96u64 * 96u64
+        // With no fill in the feedback, the colour of the profile stays.
+        let plain = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, none, .Some(fill_feedback(.None)), .None)
+        assert count_color(plain, blue) == 96u64 * 96u64
+
+        // The fill covers the page background of a surface with no colour.
+        let backdrop = oc.core.solid_image(96u32, 96u32, [9u8, 99u8, 9u8])
+        let bare = SurfaceContent.empty()
+        let over = surface_image_with_on(sz, bare, LabelStyle.empty(), .None, .None, none, .Some(fill_feedback(.Some(red))), .Some(backdrop))
+        assert count_color(over, red) == 96u64 * 96u64
+
+        // The other parts of the feedback stay: the level bar and the frame of the state On
+        // are on the fill.
+        let with_level = fill_feedback(.Some(yellow))
+        with_level.level = .Some(50u8)
+        with_level.state = .Some(.On)
+        let lv = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, none, .Some(with_level), .None)
+        assert count_color(lv, yellow) > 96u64 * 96u64 / 2u64
+        assert count_color(lv, yellow) < 96u64 * 96u64
+        assert count_color(lv, blue) == 0u64
+        // The frame has the colour of text on the fill: black on yellow.
+        assert oc.core.get_rgb(lv, 0u32, 0u32) == [0u8, 0u8, 0u8]
+
+        // The automatic colour of the label follows the fill: a label on yellow is black, and
+        // the same label on the dark colour of the profile is white.
+        content.base.label = .Some("WAIT")
+        let on_blue = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, none, .None, .None)
+        let on_yellow = surface_image_with_on(sz, content, LabelStyle.empty(), .None, .None, none, .Some(fill_feedback(.Some(yellow))), .None)
+        assert count_color(on_blue, Color.white()) > 0u64
+        assert count_color(on_blue, Color.black()) == 0u64
+        assert count_color(on_yellow, Color.black()) > 0u64
+        assert count_color(on_yellow, Color.white()) == 0u64
     }
 }

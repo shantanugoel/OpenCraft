@@ -1,5 +1,6 @@
 /// The part of the application that must operate also while macOS tracks a menu or a move of the
-/// window: the engine, its actions, the control socket, and the lines of the native shell.
+/// window: the engine, its actions, the keys from a program, the control socket, and the lines of
+/// the native shell.
 namespace oc.app
 
 /// Time between two runs of the action clock with no other work.
@@ -12,6 +13,10 @@ pub linear struct LiveApp {
     mirror: oc.control.Mirror,
     dispatcher: oc.actions.ActionDispatcher,
     requests: std.sync.Channel<oc.engine.Request>,
+    /// The handler of the keys from a program (decision 0047), and the requests of the engine for
+    /// it.
+    live_keys: oc.programs.LiveKeys,
+    live_key_requests: std.sync.Channel<oc.engine.Request>,
     control: Option<oc.control.ControlServer>,
     /// Icons for the picker and for the control socket.
     icons: Option<oc.engine.IconSet>,
@@ -32,6 +37,8 @@ pub linear struct LiveApp {
 fn LiveApp.new(
     move eng: oc.engine.Engine,
     move requests: std.sync.Channel<oc.engine.Request>,
+    move live_keys: oc.programs.LiveKeys,
+    move live_key_requests: std.sync.Channel<oc.engine.Request>,
     move state: ViewState,
     assets_dir: str,
     home: str,
@@ -43,6 +50,8 @@ fn LiveApp.new(
         mirror: oc.control.Mirror.new(),
         dispatcher: oc.actions.ActionDispatcher.new(),
         requests: move requests,
+        live_keys: move live_keys,
+        live_key_requests: move live_key_requests,
         control: .None,
         icons: .None,
         state: move state,
@@ -90,6 +99,7 @@ fn LiveApp.tick(mut a: LiveApp, now_ns: u64) needs {
             .Err(_) => break,
         }
     }
+    if a.serve_live_keys() { has_news = true }
     let step_is_due = (a.dispatcher.next_step_ns() ?? 0xFFFF_FFFF_FFFF_FFFFu64) <= now_ns
     if has_news || step_is_due || now_ns >= a.last_clock_ns + ACTION_CLOCK_NS {
         a.last_clock_ns = now_ns
@@ -105,6 +115,35 @@ fn LiveApp.tick(mut a: LiveApp, now_ns: u64) needs {
         a.run_commands(now_ns)
         a.serve_programs(now_ns)
     }
+}
+
+/// Give the requests of the engine to the handler of the keys from a program, and take what the
+/// programs sent. True if the engine got a message. The call does not wait.
+fn LiveApp.serve_live_keys(mut a: LiveApp) -> bool needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    oc.core.HidTransport,
+    oc.core.SleepClock,
+    oc.engine.TextRenderer,
+} {
+    let has_news = false
+    loop {
+        match a.live_key_requests.try_recv() {
+            .Ok(req) => {
+                let replies = a.live_keys.handle_request(move req)
+                for rep in move replies { a.eng.handler_message(move rep) }
+                has_news = true
+            },
+            .Err(_) => break,
+        }
+    }
+    let replies = a.live_keys.poll()
+    for rep in move replies {
+        a.eng.handler_message(move rep)
+        has_news = true
+    }
+    has_news
 }
 
 /// Bring the events of the engine into the window and the control socket. True if there were any.
@@ -202,7 +241,7 @@ fn LiveApp.set_listening(mut a: LiveApp) needs { std.sys.Net, std.sys.Fs, std.sy
     }
 }
 
-/// Release the device, the socket and the channel of the actions.
+/// Release the device, the sockets and the channels of the actions.
 fn LiveApp.finish(move a: LiveApp) needs {
     std.sys.Random,
     std.sys.Fs,
@@ -214,11 +253,13 @@ fn LiveApp.finish(move a: LiveApp) needs {
     oc.actions.WallClock,
     oc.actions.SystemHost,
 } {
-    let LiveApp { eng, requests, control, dispatcher, .. } = move a
+    let LiveApp { eng, requests, live_keys, live_key_requests, control, dispatcher, .. } = move a
     dispatcher.finish()
+    live_keys.close()
     if move control is .Some(server) { server.stop() }
     for ev in eng.finish() { log_event(ev) }
     std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move live_key_requests)
 }
 
 /// The file as something that a key or a panel can use.

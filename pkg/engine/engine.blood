@@ -698,6 +698,7 @@ priv fn other_feedback(fb: Feedback) -> Feedback {
         out.level = fb.level
         out.state = flipped
     }
+    out.fill = fb.fill
     out
 }
 

@@ -28,7 +28,7 @@ a phase forces a decision. Do not write a record for a decision that can wait.
 | [0010](0010-core-text-for-surface-labels.md) | Use Core Text for surface labels on macOS | Accepted. 0043 adds installed families, italic, and underline. |
 | [0011](0011-engine-thread-model.md) | The engine has one thread, and the shell uses messages | Accepted |
 | [0012](0012-action-handler-interface.md) | An action handler gets requests and sends messages, on its own thread | Accepted. A note of 2026-11-14 gives the registry of kind modules. 0042 adds `HoldStart`, `HoldEnd`, and `LongPress`. |
-| [0013](0013-action-feedback-on-a-surface.md) | An action changes a surface with feedback data, and the engine makes the image | Accepted. 0042 adds the `step` part. |
+| [0013](0013-action-feedback-on-a-surface.md) | An action changes a surface with feedback data, and the engine makes the image | Accepted. 0042 adds the `step` part. 0047 adds the fill part. |
 | [0014](0014-action-settings-description.md) | An action kind describes its settings as a list of fields | Accepted. 0038 says when the shell shows a field. 0042 adds static flags, `steps`, and `TurnList`. |
 | [0015](0015-four-bar-panels-and-touch-gestures.md) | The touch bar shows four bar panels, and the device identifies the touch gestures | Accepted |
 | [0016](0016-pages-and-engine-requests-from-a-handler.md) | The engine holds the active page, and a handler asks the engine with a message | Accepted. 0036 adds the open folders to the active page. |
@@ -60,6 +60,7 @@ a phase forces a decision. Do not write a record for a decision that can wait.
 | [0042](0042-gesture-timers.md) | The engine makes the long press, the double press, and the hold with timers, and a key can have two faces | Accepted. 0043 makes schema version 8. |
 | [0043](0043-faces-fonts-and-schema-8.md) | Installed fonts, label styles, image crop, the clock handler, and profile schema 8 | Accepted |
 | [0044](0044-blood-replaces-rust.md) | The Blood implementation replaces the Rust implementation | Accepted |
+| [0047](0047-live-key-and-its-socket.md) | A different program gives the look of a key through a socket of a handler | Proposed |
 
 ## Template
 

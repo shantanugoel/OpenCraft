@@ -1,0 +1,358 @@
+namespace oc.programs
+
+// A socket for the other programs of the user on the same computer.
+//
+// The socket is a Unix domain stream socket for the user only (mode 0600). Any program of the
+// user can connect. The server closes the connection of a program of a different user, as
+// the control socket does. The text is UTF-8. Each line ends with a line feed. A carriage
+// return before the line feed is not a part of the line.
+//
+// The server does not wait: `LineServer.poll` takes what is there, and `LineServer.send` gives
+// a line to the system. The server drops a program that breaks a rule:
+//
+// - a line that is longer than the line limit, or bytes that are not UTF-8;
+// - a program that does not read its lines, so that the system can hold no more of them.
+//
+// Thus one program cannot stop OpenCraft, and cannot make it use more and more memory.
+//
+// The owner of the server can sleep until `poll` has work: `LineServer.readables` gives the
+// descriptors that are readable then.
+
+/// The most programs that are connected at one time. The server closes the connection of a
+/// program that comes after them.
+pub const PROGRAM_LIMIT: u64 = 32u64
+
+/// The most bytes that one `poll` reads from one program, so that one program cannot hold the
+/// others.
+priv const READ_LIMIT: u64 = 65536u64
+
+/// The number of bytes that one read asks for.
+priv const READ_SIZE: u64 = 4096u64
+
+/// What occurred at the socket.
+@derive(Eq, Show)
+pub enum LineEvent {
+    /// A program connected. `program` is its number: no other program gets this number.
+    Joined { program: u64 },
+    /// A program sent one line. `text` has no line feed.
+    Line { program: u64, text: str },
+    /// A program went away, or the server dropped it.
+    Left { program: u64 },
+}
+
+/// A descriptor of the server that is readable when `LineServer.poll` has work.
+@derive(Copy, Eq, Show)
+pub struct Readable {
+    /// The program of the connection. `.None`: the descriptor is the socket.
+    pub program: Option<u64>,
+    pub fd: i32,
+}
+
+/// One program that is connected.
+priv linear struct Program {
+    id: u64,
+    fd: std.os.Fd,
+    /// The bytes of a line that is not complete.
+    partial: std.bytes.Bytes,
+}
+
+priv fn Program.close(move p: Program) needs { std.sys.Net } {
+    let Program { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The socket file, its listener, and the programs that are connected.
+pub linear struct LineServer {
+    path: str,
+    listener: Option<std.os.Fd>,
+    /// The identity of the socket file. `close` removes the file at the path only if it is
+    /// this file: a different process can have a newer socket there.
+    file: Option<std.sys.FileId>,
+    programs: Vec<Program>,
+    next_id: u64,
+    line_limit: u64,
+    /// The programs that `send` dropped. The next `poll` reports them.
+    left: Vec<u64>,
+}
+
+/// A server with no socket. No program can connect.
+pub fn LineServer.without_socket() -> LineServer {
+    LineServer {
+        path: "",
+        listener: .None,
+        file: .None,
+        programs: std.Vec.new_linear<Program>(),
+        next_id: 0u64,
+        line_limit: 0u64,
+        left: [],
+    }
+}
+
+priv fn is_socket(st: std.sys.Stat) -> bool {
+    st.kind == .Other && (st.mode & 0o170000u16) == 0o140000u16
+}
+
+/// Make the socket at `path`. A line of a program has `line_limit` bytes at most, with no line
+/// feed. A socket file that an earlier process left at `path` is removed. A file at `path` that
+/// is not a socket is an error, and it stays.
+pub fn LineServer.open(path: str, line_limit: u64) -> LineServer needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let found = try { std.sys.Fs.stat(path)? }
+    match found {
+        .Ok(st) => {
+            if !is_socket(st) {
+                fail std.sys.IoError { path: path.clone(), kind: .Exists }
+            }
+            std.sys.Fs.remove(path)?
+        },
+        .Err(e) => {
+            if e.kind != .NotFound { fail e }
+        },
+    }
+    let fd = std.sys.Unix.listen_with_mode(path, 16, 0o600u32)?
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        let _gone = try { std.sys.Fs.remove(path)? }
+        fail e
+    }
+    let file: Option<std.sys.FileId> = match try { std.sys.Fs.stat(path)? } {
+        .Ok(st) => st.file_id(),
+        .Err(_) => .None,
+    }
+    LineServer {
+        path: path.clone(),
+        listener: .Some(move fd),
+        file,
+        programs: std.Vec.new_linear<Program>(),
+        next_id: 0u64,
+        line_limit,
+        left: [],
+    }
+}
+
+/// True: the server has a socket.
+pub fn LineServer.is_open(s: LineServer) -> bool {
+    s.listener.is_some()
+}
+
+/// The path of the socket file. Empty: the server has no socket.
+pub fn LineServer.path(s: LineServer) -> str {
+    s.path.clone()
+}
+
+/// The number of programs that are connected.
+pub fn LineServer.count(s: LineServer) -> u64 {
+    s.programs.len_linear()
+}
+
+/// The descriptors that are readable when `poll` has work: the socket, when a program waits
+/// there, and the connection of each program, when the program sent bytes or went away. A
+/// server with no socket has none.
+pub fn LineServer.readables(s: LineServer) -> Vec<Readable> {
+    let out: Vec<Readable> = []
+    if s.listener is .Some(fd) {
+        out.push(Readable { program: .None, fd: fd.borrow().raw_fd() })
+    }
+    for i in 0u64..s.programs.len_linear() {
+        out.push(Readable { program: .Some(s.programs[i].id), fd: s.programs[i].fd.borrow().raw_fd() })
+    }
+    out
+}
+
+/// Close the socket and each connection, and remove the socket file.
+pub fn LineServer.close(move s: LineServer) needs { std.sys.Fs, std.sys.Net } {
+    let LineServer { path, listener, file, programs, .. } = move s
+    std.Vec.drain_with(move programs) { move p => p.close() }
+    if move listener is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    if file is .Some(own) {
+        let now: Option<std.sys.FileId> = match try { std.sys.Fs.stat(path)? } {
+            .Ok(st) => st.file_id(),
+            .Err(_) => .None,
+        }
+        if now == .Some(own) {
+            let _gone = try { std.sys.Fs.remove(path)? }
+        }
+    }
+}
+
+/// Take each complete line out of `partial`, the bytes of a program that the server did not
+/// use yet. `.None`: the program broke a rule, because a line is longer than `line_limit` or is
+/// not UTF-8.
+pub fn take_lines(mut partial: std.bytes.Bytes, line_limit: u64) -> Option<Vec<str>> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let total = partial.len()
+    while start < total {
+        let data = partial.view_of()
+        let end = std.bytes.find_byte(data, start, total, 10u8)
+        if end >= total { break }
+        let stop = if end > start && data[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if stop - start > line_limit {
+            return .None
+        }
+        let text = try { std.text.from_utf8_slice(data[start..stop])? } catch { std.Malformed { .. } => return .None }
+        lines.push(move text)
+        start = end + 1u64
+    }
+    partial.consume(start)
+    // The rest is the start of the next line. It can have a carriage return after the longest
+    // line.
+    if partial.len() > line_limit + 1u64 {
+        return .None
+    }
+    .Some(move lines)
+}
+
+priv fn LineServer.index_of(s: LineServer, program: u64) -> Option<u64> {
+    for i in 0u64..s.programs.len_linear() {
+        if s.programs[i].id == program { return .Some(i) }
+    }
+    .None
+}
+
+/// Close the connection of the program at `index`. The caller reports that it left.
+priv fn LineServer.drop_at(mut s: LineServer, index: u64) needs { std.sys.Net } {
+    if s.programs.try_remove(index) is .Some(p) {
+        p.close()
+    }
+}
+
+/// True for the user of this process. A check that fails is a refusal.
+priv fn is_own_user(peer: Option<u32>, own: Option<u32>) -> bool { peer is .Some(_) && peer == own }
+
+priv fn peer_user(fd: std.os.Fd) -> Option<u32> needs { std.sys.Unix } {
+    match try { std.sys.Unix.peer(fd)? } {
+        .Ok(peer) => .Some(peer.uid()),
+        .Err(_) => .None,
+    }
+}
+
+/// Take each program that waits at the socket.
+priv fn LineServer.accept(mut s: LineServer, mut out: Vec<LineEvent>) needs { std.sys.Unix, std.sys.Net } {
+    while true {
+        let next: Option<std.os.Fd> = match s.listener {
+            .Some(listener) => try { std.sys.Net.accept_nonblocking(listener)? },
+            .None => .None,
+        }
+        let .Some(fd) = move next else { return }
+        // The mode of the socket file keeps the other users out. This is the second check.
+        if !is_own_user(peer_user(fd), std.os.current_euid()) || s.programs.len_linear() >= PROGRAM_LIMIT {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let id = s.next_id
+        s.next_id += 1u64
+        s.programs.push_linear(Program { id, fd: move fd, partial: std.bytes.Bytes.with_capacity(256u64) })
+        out.push(.Joined { program: id })
+    }
+}
+
+/// Read what the program sent. False: the program is gone, or it broke a rule.
+priv fn Program.read(mut p: Program, line_limit: u64, mut out: Vec<LineEvent>) -> bool needs { std.sys.Net } {
+    let taken: u64 = 0u64
+    while taken < READ_LIMIT {
+        let got = try { std.sys.Net.recv_upto(p.fd, mut p.partial, READ_SIZE)? }
+        match got {
+            // The program closed the stream.
+            .Ok(0u64) => return false,
+            .Ok(n) => {
+                taken += n
+                let .Some(lines) = take_lines(mut p.partial, line_limit) else { return false }
+                for line in move lines {
+                    out.push(.Line { program: p.id, text: move line })
+                }
+            },
+            .Err(e) => {
+                // Nothing more is there now.
+                return e.kind == .WouldBlock || e.is_interrupted()
+            },
+        }
+    }
+    true
+}
+
+/// Give the bytes of one line to the program. False: the system took no byte or not all
+/// bytes, because the program does not read, or it is gone.
+priv fn Program.send(p: Program, data: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let r = try { std.sys.Net.send_from(p.fd, data, sent)? }
+        match r {
+            .Ok(0u64) => return false,
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if !e.is_interrupted() { return false }
+            },
+        }
+    }
+    true
+}
+
+/// Take what occurred at the socket: the programs that connected, the lines that the programs
+/// sent, and the programs that went away. The call does not wait.
+pub fn LineServer.poll(mut s: LineServer) -> Vec<LineEvent> needs { std.sys.Unix, std.sys.Net } {
+    let out: Vec<LineEvent> = []
+    for id in std.mem.replace(mut s.left, []) {
+        out.push(.Left { program: id })
+    }
+    s.accept(mut out)
+    let i: u64 = 0u64
+    while i < s.programs.len_linear() {
+        let limit = s.line_limit
+        if s.programs[i].read(limit, mut out) {
+            i += 1u64
+        } else {
+            let id = s.programs[i].id
+            s.drop_at(i)
+            out.push(.Left { program: id })
+        }
+    }
+    out
+}
+
+priv fn line_bytes(line: str) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    data.push_str(line)
+    data.push_byte(10u8)
+    data
+}
+
+/// Send one line to the program `program`. False: the program is not connected, or the server
+/// dropped it now because it does not read its lines. The next `poll` reports a program that
+/// the server dropped.
+pub fn LineServer.send(mut s: LineServer, program: u64, line: str) -> bool needs { std.sys.Net } {
+    let .Some(i) = s.index_of(program) else { return false }
+    if s.programs[i].send(line_bytes(line)) {
+        return true
+    }
+    s.drop_at(i)
+    s.left.push(program)
+    false
+}
+
+/// Send one line to each program. Returns the number of programs that got the line. The next
+/// `poll` reports a program that the server dropped.
+pub fn LineServer.send_all(mut s: LineServer, line: str) -> u64 needs { std.sys.Net } {
+    let data = line_bytes(line)
+    let i: u64 = 0u64
+    while i < s.programs.len_linear() {
+        if s.programs[i].send(data) {
+            i += 1u64
+        } else {
+            let id = s.programs[i].id
+            s.drop_at(i)
+            s.left.push(id)
+        }
+    }
+    s.programs.len_linear()
+}
+
+/// Close the connection of the program `program`. The next `poll` reports that it left.
+pub fn LineServer.drop_program(mut s: LineServer, program: u64) needs { std.sys.Net } {
+    if s.index_of(program) is .Some(i) {
+        s.drop_at(i)
+        s.left.push(program)
+    }
+}

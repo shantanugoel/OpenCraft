@@ -394,7 +394,8 @@ priv fn render_with_level(
     }
 }
 
-/// Render a surface with optional feedback (label override, level bar 0..100, and On frame or On face).
+/// Render a surface with optional feedback (label override, fill colour, level bar 0..100, and On frame or
+/// On face).
 pub fn surface_image_with_on(
     size: Size,
     content: SurfaceContent,
@@ -425,6 +426,12 @@ pub fn surface_image_with_on(
         .Some(fb) => {
             if fb.label is .Some(lbl) {
                 active_face.label = .Some(lbl.clone())
+            }
+            // The fill of the feedback replaces the fill colour of the surface. The automatic
+            // colour of the label and of the icon follows it, and the page background does not
+            // show.
+            if fb.fill is .Some(fill) {
+                active_face.color = .Some(fill)
             }
             fb.level
         },

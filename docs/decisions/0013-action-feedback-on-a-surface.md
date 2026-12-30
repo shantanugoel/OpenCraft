@@ -40,6 +40,16 @@ The engine sends `Event::Step { binding, step }` when the part changes. The
 value is `None` when the feedback is removed or the binding disappears. The
 engine forwards the data and reads no settings (rule 8).
 
+Note (2026-12-30): [decision 0047](0047-live-key-and-its-socket.md) added one
+more optional part, for a key that shows the state of a different program:
+
+| Part | Meaning |
+|---|---|
+| Fill | A colour. It replaces the fill colour of the surface while the feedback applies. The automatic colour of the label and of the icon follows it, as it follows the fill colour of the profile. The image and the icon of the surface stay on it. A surface with this part does not show the page background. |
+
+The level bar and the frame of the state On are on the fill. The shell gets
+the same image (rule 11). Each handler can use the part.
+
 **The surface.** The feedback of a binding shows on the feedback surface of
 its control. For a control that has a display, this is its surface. For a
 knob, the descriptor names the surface: on the N4 Pro, knob N has bar panel

@@ -451,6 +451,33 @@ priv fn do_host_requests(mut s: ViewState, temp_png: str) needs { std.sys.Fs, oc
     }
 }
 
+/// The watch of one descriptor of the keys from a program.
+priv struct ProgramWake {
+    source: oc.programs.Readable,
+    wake: ui.FdWake,
+}
+
+/// Watch each descriptor of `now`, so that the loop of the window does not sleep while a
+/// program waits. Stop the watch of each descriptor that is not in `now`.
+priv fn watch_programs(mut wakes: Vec<ProgramWake>, now: [oc.programs.Readable], sh: ui.Window) needs { ui.WindowHost } {
+    let i = 0u64
+    while i < wakes.len() {
+        let source = wakes[i].source
+        let is_there = for r in now { if r == source { break true } } else { false }
+        if is_there {
+            let _armed = wakes[i].wake.rearm()
+            i += 1u64
+        } else if wakes.try_remove(i) is .Some(old) {
+            old.wake.close()
+        }
+    }
+    for source in now {
+        let is_watched = for w in wakes { if w.source == source { break true } } else { false }
+        if is_watched { continue }
+        if sh.watch_fd(source.fd) is .Some(wake) { wakes.push(ProgramWake { source, wake: move wake }) }
+    }
+}
+
 priv fn run_gui_app(
     profiles_dir: str,
     config_dir: str,
@@ -531,13 +558,16 @@ priv fn run_gui_app(
     // Action handler channel connecting engine to in-process ActionDispatcher.
     let req_ch: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(REQUEST_LIMIT)
     let port = oc.engine.HandlerPort.new(oc.actions.ActionDispatcher.kinds(), req_ch.sink())
+    // The keys from a program have a handler of their own (decision 0047).
+    let live_key_ch: std.sync.Channel<oc.engine.Request> = std.sync.Channel.new(REQUEST_LIMIT)
+    let live_key_port = oc.engine.HandlerPort.new(oc.programs.LiveKeys.kinds(), live_key_ch.sink())
 
     let link = oc.core.Link.new()
     if no_device {
         let _stopped = try { link.stop()? }
     }
     let start_model = oc.engine.start_descriptor(pdir)
-    let eng = oc.engine.Engine.new(move link, move pdir, start_model, move icons, [move port])
+    let eng = oc.engine.Engine.new(move link, move pdir, start_model, move icons, [move port, move live_key_port])
     eng.set_home(home.clone())
     if std.sys.Env.var("OPENCRAFT_SWITCH_TRACE") is .Some(_) { eng.trace_switches() }
 
@@ -575,7 +605,12 @@ priv fn run_gui_app(
     }
 
     state.control_toggle_dirty = state.shell.allow_control
-    let app = LiveApp.new(move eng, move req_ch, move state, assets_dir, home, config_dir, no_device)
+    // The socket for the programs that give the look of a key. If the handler cannot make it,
+    // the user gets one message, and these keys do nothing.
+    let live_key_problems: Vec<oc.engine.Message> = []
+    let live_keys = oc.programs.LiveKeys.open(oc.programs.live_keys_socket_path(), mut live_key_problems)
+    let app = LiveApp.new(move eng, move req_ch, move live_keys, move live_key_ch, move state, assets_dir, home, config_dir, no_device)
+    for msg in move live_key_problems { app.eng.handler_message(move msg) }
     let _shown = app.show_engine_events(oc.core.SleepClock.now_ns())
 
     let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, "OpenCraft", ui_theme_of(app.state.theme_mode), ui.SurfaceMode.Standard { start_hidden: !show_win })
@@ -596,6 +631,8 @@ priv fn run_gui_app(
     // Wakes the loop when a program connects to the control socket.
     let control_wake: Option<ui.FdWake> = .None
     let is_control_watched = false
+    // Wake the loop when a program of the keys from a program connects, sends bytes, or goes away.
+    let program_wakes: Vec<ProgramWake> = []
     let watch_until_ns = 0u64
     let (traced_device, traced_frame) = (false, false)
 
@@ -763,6 +800,7 @@ priv fn run_gui_app(
         } else if control_wake is .Some(w) {
             let _armed = w.rearm()
         }
+        watch_programs(mut program_wakes, app.live_keys.readables(), sh)
         let wait_ms: u64 = if dirty || app.dirty || !app.state.pending_commands.is_empty() {
             0u64
         } else if active || !app.state.highlights.is_empty() || now_ns < watch_until_ns {
@@ -801,6 +839,7 @@ priv fn run_gui_app(
     }
     if move hid_wake is .Some(w) { w.close() }
     if move control_wake is .Some(w) { w.close() }
+    watch_programs(mut program_wakes, [], sh)
 
     log(LOG_QUIT)
     std.hot.box_put<LiveApp>(live, move app)

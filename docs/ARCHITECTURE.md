@@ -87,7 +87,7 @@ at the same time.
 | Probe | `pkg/probe` |
 | Engine | `pkg/engine`, `pkg/text` (label text) |
 | GUI application | `pkg/app`, `pkg/sys` (macOS functions), `pkg/control` (control socket) |
-| Built-in action handlers | `pkg/actions` |
+| Built-in action handlers | `pkg/actions`, `pkg/programs` (the keys from a program, and their socket) |
 
 The reason for these packages is in decisions
 [0044](decisions/0044-blood-replaces-rust.md),
@@ -100,7 +100,10 @@ the menu bar item and for the start at login is shell code in `pkg/app` and
 See decisions [0020](decisions/0020-menu-bar-item-and-dock-icon.md) and
 [0021](decisions/0021-start-at-login.md). A different program can control
 OpenCraft through a socket of the shell, when the user permits it. See
-[decision 0040](decisions/0040-control-socket.md). The layout of the window is in
+[decision 0040](decisions/0040-control-socket.md). A different program can
+give the look of a key, and get its gestures, through a socket of a built-in
+action handler. See
+[decision 0047](decisions/0047-live-key-and-its-socket.md). The layout of the window is in
 [decision 0029](decisions/0029-window-layout.md), and its design language is
 in [DESIGN.md](DESIGN.md). The built-in action handlers are not a layer:
 they use only the handler interface of the engine (rule 8).
@@ -109,13 +112,15 @@ The engine is in these files of `pkg/engine`: `engine.blood` (the device, the
 input, and the drawing), `commands.blood` and `profile_commands.blood` (the
 commands of a shell), `power.blood` (sleep, lock, and screen off), and
 `profile_text.blood` with `toml_text.blood` (the profile file). `live.blood`
-of `pkg/app` is the loop that gives the engine, the actions, and the control
-socket their turns.
+of `pkg/app` is the loop that gives the engine, the actions, the keys from a
+program, and the control socket their turns.
 
 To add a built-in action kind, add it to a `kinds_*.blood` file of
 `pkg/actions`, to the registry in `registry.blood`, and to the dispatcher in
 `dispatch.blood`. The handler interface is in
-[decision 0012](decisions/0012-action-handler-interface.md).
+[decision 0012](decisions/0012-action-handler-interface.md). A kind with a
+handler of its own has its own handler port, and the dispatcher does not
+operate it: the key from a program is such a kind.
 
 ## 5. Rules
 
@@ -154,8 +159,9 @@ These rules stay true in all phases.
    [0013](decisions/0013-action-feedback-on-a-surface.md),
    [0014](decisions/0014-action-settings-description.md),
    [0016](decisions/0016-pages-and-engine-requests-from-a-handler.md),
-   [0017](decisions/0017-toggle-and-sequence-actions.md), and
-   [0042](decisions/0042-gesture-timers.md).
+   [0017](decisions/0017-toggle-and-sequence-actions.md),
+   [0042](decisions/0042-gesture-timers.md), and
+   [0047](decisions/0047-live-key-and-its-socket.md).
    - An action has a kind and settings. The kind is an identifier with a
      namespace, for example `opencraft.hotkey`.
    - The engine sends the settings to the handler for that kind and does not

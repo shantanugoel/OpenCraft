@@ -1,0 +1,248 @@
+namespace oc.programs
+
+// These tests make sockets in a temporary directory. They open no device.
+
+priv fn drop_dir(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    let r = try { td.close()? }
+    match move r {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {},
+    }
+}
+
+/// A temporary directory with a short path. The path of a Unix socket has 103 bytes at most,
+/// and the usual temporary directory of a test is too long for it.
+priv fn short_dir() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "oc-ls-")?
+}
+
+/// Connect a program to the socket at `path`. Its reads do not wait.
+priv fn program_at(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+priv fn program_send(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+}
+
+/// All that the program can read now, as text. `<closed>` at the end: the server closed the
+/// connection.
+priv fn program_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.with_capacity(256u64)
+    let closed = false
+    while true {
+        let r = try { std.sys.Net.recv_upto(fd, mut got, 4096u64)? }
+        match r {
+            .Ok(0u64) => {
+                closed = true
+                break
+            },
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    let text = std.text.from_utf8_lossy(got.view_of())
+    if closed { "${text}<closed>" } else { text }
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    b
+}
+
+test "take_lines gives the complete lines and keeps the rest" {
+    let b = bytes_of("one\ntwo\r\n\nthr")
+    assert take_lines(mut b, 16u64) == .Some(["one", "two", ""])
+    assert b.view_of() == b"thr"
+    b.push_str("ee\n")
+    assert take_lines(mut b, 16u64) == .Some(["three"])
+    assert b.len() == 0u64
+    assert take_lines(mut b, 16u64) == .Some([])
+
+    // A line of the limit is correct. A longer line breaks the rule.
+    let at_limit = bytes_of("12345678\n")
+    assert take_lines(mut at_limit, 8u64) == .Some(["12345678"])
+    let with_return = bytes_of("12345678\r\n")
+    assert take_lines(mut with_return, 8u64) == .Some(["12345678"])
+    let long = bytes_of("123456789\n")
+    assert take_lines(mut long, 8u64) == .None
+    // The start of a line that cannot be correct breaks the rule before its line feed comes.
+    let open = bytes_of("1234567890")
+    assert take_lines(mut open, 8u64) == .None
+    let open_at_limit = bytes_of("12345678\r")
+    assert take_lines(mut open_at_limit, 8u64) == .Some([])
+
+    // Bytes that are not UTF-8.
+    let bad = std.bytes.Bytes.with_capacity(4u64)
+    bad.push_byte(0xFFu8)
+    bad.push_byte(10u8)
+    assert take_lines(mut bad, 8u64) == .None
+}
+
+test "only a program of the user of this process stays connected" {
+    assert is_own_user(.Some(501u32), .Some(501u32))
+    assert !is_own_user(.Some(502u32), .Some(501u32))
+    assert !is_own_user(.Some(0u32), .Some(501u32))
+    // A user that the system does not give is a refusal.
+    assert !is_own_user(.None, .Some(501u32))
+    assert !is_own_user(.None, .None)
+}
+
+test "programs connect, send lines, get lines, and go away" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("s.sock")?
+        let server = LineServer.open(path, 64u64)?
+        defer server.close()
+        assert server.is_open()
+        assert server.path() == path
+        // The socket is for the user only.
+        let st = std.sys.Fs.stat(path)?
+        assert is_socket(st)
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert server.poll().is_empty()
+        // With no program, only the socket can have work.
+        let socket_only = server.readables()
+        assert socket_only.len() == 1u64
+        assert socket_only[0].program.is_none() && socket_only[0].fd >= 0
+
+        let a = program_at(path)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = program_at(path)?
+        defer std.sys.Net.close_quiet(move b)
+        assert server.poll() == [.Joined { program: 0u64 }, .Joined { program: 1u64 }]
+        assert server.count() == 2u64
+        // Each program has its own descriptor.
+        let with_two = server.readables()
+        assert with_two.len() == 3u64
+        assert with_two[0] == socket_only[0]
+        assert with_two[1].program == .Some(0u64) && with_two[2].program == .Some(1u64)
+        assert with_two[1].fd >= 0 && with_two[1].fd != with_two[2].fd && with_two[1].fd != with_two[0].fd
+
+        // Two lines and the start of a third in one write. The rest comes later.
+        program_send(a, "face\tx\tlabel=1\nclear\tx\nfa")?
+        program_send(b, "hello\r\n")?
+        assert server.poll() == [
+            .Line { program: 0u64, text: "face\tx\tlabel=1" },
+            .Line { program: 0u64, text: "clear\tx" },
+            .Line { program: 1u64, text: "hello" },
+        ]
+        program_send(a, "ce\ty\n")?
+        assert server.poll() == [.Line { program: 0u64, text: "face\ty" }]
+
+        // Lines to one program, and to each program.
+        assert server.send(1u64, "press\tx")
+        assert !server.send(7u64, "press\tx")
+        assert server.send_all("shown\ty") == 2u64
+        assert program_read(a) == "shown\ty\n"
+        assert program_read(b) == "press\tx\nshown\ty\n"
+
+        // A program that goes away.
+        std.sys.Net.close_quiet(std.mem.replace(mut a, program_at(path)?))
+        let evs = server.poll()
+        assert evs == [.Joined { program: 2u64 }, .Left { program: 0u64 }]
+        assert server.count() == 2u64
+        let after = server.readables()
+        assert after.len() == 3u64
+        assert after[1].program == .Some(1u64) && after[2].program == .Some(2u64)
+
+        // A program that the owner of the server drops.
+        server.drop_program(1u64)
+        assert server.count() == 1u64
+        assert program_read(b) == "<closed>"
+        assert server.poll() == [.Left { program: 1u64 }]
+    }
+}
+
+test "a program that breaks a rule is dropped" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("s.sock")?
+        let server = LineServer.open(path, 16u64)?
+        defer server.close()
+
+        // A line that is too long.
+        let a = program_at(path)?
+        defer std.sys.Net.close_quiet(move a)
+        program_send(a, "ok\n12345678901234567890\nnot read\n")?
+        assert server.poll() == [.Joined { program: 0u64 }, .Left { program: 0u64 }]
+        assert program_read(a) == "<closed>"
+
+        // Bytes that are not UTF-8.
+        let b = program_at(path)?
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, [0xC3u8, 0x28u8, 10u8])?
+        assert server.poll() == [.Joined { program: 1u64 }, .Left { program: 1u64 }]
+
+        // A program that does not read its lines: the system holds some of them, and then
+        // the server drops the program. A program that reads stays.
+        let slow = program_at(path)?
+        defer std.sys.Net.close_quiet(move slow)
+        let quick = program_at(path)?
+        defer std.sys.Net.close_quiet(move quick)
+        assert server.poll() == [.Joined { program: 2u64 }, .Joined { program: 3u64 }]
+        let line = "x".repeat(1000u64)
+        let left: u64 = 2u64
+        for _ in 0u64..2000u64 {
+            left = server.send_all(line)
+            let _ = program_read(quick)
+            if left < 2u64 { break }
+        }
+        assert left == 1u64
+        assert server.poll() == [.Left { program: 2u64 }]
+        assert server.send(3u64, "last")
+        assert program_read(quick) == "last\n"
+    }
+}
+
+test "the socket file: an old socket is replaced, another file stays, and close removes only its own file" {
+    provide { std.sys.Host } {
+        let td = short_dir()?
+        defer drop_dir(move td)
+        let path = td.join("s.sock")?
+
+        // A file that is not a socket is an error, and it stays.
+        std.sys.write_text(path, "data")?
+        let refused = try { LineServer.open(path, 64u64)? }
+        match move refused {
+            .Ok(s) => { s.close(); assert false },
+            .Err(e) => assert e.kind == .Exists,
+        }
+        assert std.sys.Fs.read_text(path)? == "data"
+        std.sys.Fs.remove(path)?
+
+        // A second server at the same path takes the place of the first. The first then
+        // removes no file: the file at the path is not its own.
+        let first = LineServer.open(path, 64u64)?
+        let opened = try { LineServer.open(path, 64u64)? }
+        first.close()
+        let second = opened?
+        let there = oc.engine.fs_exists(path)
+        let conn = try { program_at(path)? }
+        let joined = second.poll()
+        second.close()
+        let p = conn?
+        defer std.sys.Net.close_quiet(move p)
+        assert there
+        assert joined == [.Joined { program: 0u64 }]
+        assert !std.sys.Fs.exists(path)?
+        assert program_read(p) == "<closed>"
+
+        // A server with no socket has no program.
+        let none = LineServer.without_socket()
+        assert !none.is_open()
+        assert none.readables().is_empty()
+        assert none.poll().is_empty()
+        assert none.send_all("x") == 0u64
+        none.close()
+    }
+}

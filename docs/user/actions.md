@@ -18,6 +18,7 @@ menu of the action kinds show the groups and the kinds in this order:
 | System | [Type text](#type-text) | Yes |
 | System | [Mouse event](#mouse-event) | Yes |
 | System | [Mac system function](#mac-system-function) | Only for Launchpad, Screenshot, Lock and Show desktop |
+| System | [Key from a program](#key-from-a-program) | No |
 | Media | [Media key](#media-key) | Yes |
 | Media | [Sound volume](#sound-volume) | No |
 | Media | [Microphone mute](#microphone-mute) | No |
@@ -399,6 +400,66 @@ back 300 ms after the paste. A format that its application gives only on
 request can be lost. If another application changes the clipboard in
 that time, OpenCraft keeps that new content. An application that reads the
 clipboard later can miss the paste. Use typing mode for that application.
+
+## Key from a program
+
+A different program on this Mac gives the text and the colour of the key,
+and OpenCraft tells that program when you use the key. An example is a
+script that shows the state of a build on a key, and starts the build again
+when you push the key. You need such a program: OpenCraft does not supply
+one.
+
+| Setting | What to give |
+|---|---|
+| Name | The name that the program uses for this key, for example `build`. The name cannot contain a tab or a line break. |
+
+- While the program gives a text, a fill colour, or a level bar for the
+  name, the key shows them in place of its own title and fill. The image
+  and the icon of the key stay. When the program stops, the key shows its
+  own look again.
+- The action works on each gesture of each control. Two controls with the
+  same name show the same and send the same. The action of a knob shows on
+  the bar panel above the knob.
+- On the **Press** gesture of a key, the action runs when you release the
+  key. If you hold the key for half a second, the program gets a "hold" in
+  place of the "press". An action on the gesture **Long press** of the same
+  key runs in place of the "hold".
+- If no program is connected, the key shows its own look, and a push shows
+  the message "No program is connected for the key".
+
+The program connects to a socket file on this Mac. Its path is the value of
+the environment variable `OPENCRAFT_LIVE_KEYS` at the start of OpenCraft. If
+the variable is not set, the file is `opencraft-live-keys.sock` in the
+folder for temporary files of your user (the folder that `echo $TMPDIR`
+shows in Terminal). Only programs of your user can open the file.
+
+The program and OpenCraft send lines of text. A tab is between two parts of
+a line, and `NAME` is the name of the key.
+
+| The program sends | Result |
+|---|---|
+| `face<TAB>NAME<TAB>label=Build\nfailed<TAB>fill=C81E1E<TAB>level=40` | The keys with that name show the text "Build" above "failed", the fill colour `C81E1E`, and a level bar at 40 %. Each part after the name is optional. A part that the line does not have goes away. |
+| `clear<TAB>NAME` | The keys with that name show their own look again |
+
+| OpenCraft sends | When |
+|---|---|
+| `shown<TAB>NAME` | A key with that name is on the page that the device shows. A program gets this line for each such name when it connects. |
+| `hidden<TAB>NAME` | No key with that name is on the page now |
+| `press<TAB>NAME` | You used a control with that name |
+| `hold<TAB>NAME` | You held a key with that name for half a second |
+
+To try the socket from Terminal, give a key the name `build`, and then run
+this command. The key becomes red and shows "Hello". Terminal shows the
+line `shown` with the name `build`, and the line `press` with that name for
+each push of the key. Control-C stops the command, and the key shows its
+own look again.
+
+```sh
+(printf 'face\tbuild\tlabel=Hello\tfill=C81E1E\n'; cat) | nc -U "${OPENCRAFT_LIVE_KEYS:-${TMPDIR%/}/opencraft-live-keys.sock}"
+```
+
+The full rules of the lines are in
+[decision 0047](../decisions/0047-live-key-and-its-socket.md).
 
 ## Media key
 

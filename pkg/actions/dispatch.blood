@@ -59,7 +59,8 @@ priv struct DueStep {
     due_ns: u64,
 }
 
-/// Stateful dispatcher implementing all 27 built-in OpenCraft action kinds.
+/// Stateful dispatcher implementing 27 built-in OpenCraft action kinds: each kind of
+/// `all_kind_descriptions` but `KIND_LIVE_KEY`, which has a handler of its own.
 /// Zero FFI: calls `SystemHost`, `WallClock`, and `oc.core.SleepClock`.
 pub struct ActionDispatcher {
     toggles: Vec<Remembered>,
@@ -101,7 +102,11 @@ pub fn ActionDispatcher.new() -> ActionDispatcher {
 }
 
 pub fn ActionDispatcher.kinds() -> Vec<oc.engine.KindDescription> {
-    all_kind_descriptions()
+    let out: Vec<oc.engine.KindDescription> = []
+    for d in all_kind_descriptions() {
+        if d.kind != KIND_LIVE_KEY { out.push(d.clone()) }
+    }
+    out
 }
 
 priv fn remembered_index(list: [Remembered], b: oc.engine.BindingId, settings: [(str, oc.engine.Value)]) -> u64 {

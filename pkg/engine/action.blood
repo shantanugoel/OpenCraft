@@ -273,6 +273,8 @@ pub struct Feedback {
     pub other_level: Option<u8>,
     pub other_state: Option<FeedbackState>,
     pub step: Option<u64>,
+    /// A colour that replaces the fill colour of the surface while the feedback applies.
+    pub fill: Option<Color>,
 }
 
 pub fn Feedback.empty() -> Feedback {
@@ -284,6 +286,7 @@ pub fn Feedback.empty() -> Feedback {
         other_level: .None,
         other_state: .None,
         step: .None,
+        fill: .None,
     }
 }
 

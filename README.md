@@ -122,6 +122,7 @@ pkg/text/     label text with Core Text
 pkg/actions/  built-in action handlers
 pkg/sys/      macOS functions: keys, sound, menu bar item, lock
 pkg/control/  control socket, opencraft ctl, and the MCP server
+pkg/programs/ the keys from a program: the handler and its socket
 pkg/app/      opencraft, the window and the main program
 assets/       icons, starter profiles, ready profiles, the application icon
 skills/       the skill for agents
