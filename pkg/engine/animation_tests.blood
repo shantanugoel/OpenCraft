@@ -1,0 +1,487 @@
+namespace oc.engine
+
+// Animation tests: an animated image file on a surface of the model that keeps frames (the
+// macrodeck, a model on a stream), and on a model that shows only still images. The tests use
+// the fake transport, the fake stream, and temporary directories.
+
+/// One animation that the engine wrote.
+priv struct SentAnimation {
+    slot: u8,
+    delay_ms: u16,
+    /// The frames, as the device shows them. A frame that is not an image has the width 0.
+    frames: Vec<image.Image>,
+}
+
+priv fn be_u32_at(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) | (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+/// Read the writes of the fake transport: each animation, and the slot of each still image.
+priv fn sent_animations(writes: [Vec<u8>]) -> (Vec<SentAnimation>, Vec<u8>) {
+    let animations: Vec<SentAnimation> = []
+    let stills: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < writes.len() {
+        let report = writes[i]
+        i += 1u64
+        if report.len() < 17u64 { continue }
+        let animation = report[1u64..9u64] == b"CRT\x00\x00ANI"
+        if !animation && report[1u64..9u64] != b"CRT\x00\x00BAT" { continue }
+        let length = be_u32_at(report, 9u64)
+        let data: Vec<u8> = []
+        while data.len() < length && i < writes.len() {
+            data.push_bytes(writes[i][1u64..writes[i].len()])
+            i += 1u64
+        }
+        if !animation {
+            stills.push(report[13])
+            continue
+        }
+        let frames: Vec<image.Image> = []
+        let at: u64 = 0u64
+        while at + 4u64 <= length {
+            let size = be_u32_at(data, at)
+            let decoded = try { image.decode(data[(at + 4u64)..(at + 4u64 + size)], image.Caps.default())? }
+            match move decoded {
+                .Ok(img) => frames.push(move img),
+                .Err(_) => frames.push(image.Image { w: 0u32, h: 0u32, pixels: [] }),
+            }
+            at += 4u64 + size
+        }
+        assert frames.len() == report[14].to_u64()
+        animations.push(SentAnimation {
+            slot: report[13],
+            delay_ms: (report[15].to_u16() << 8u16) | report[16].to_u16(),
+            frames: move frames,
+        })
+    }
+    (move animations, move stills)
+}
+
+/// Read the writes of the fake transport: the slot of each transfer in the order of the
+/// transfers, and true if the transfer is an animation.
+priv fn sent_order(writes: [Vec<u8>]) -> Vec<(u8, bool)> {
+    let order: Vec<(u8, bool)> = []
+    let i: u64 = 0u64
+    while i < writes.len() {
+        let report = writes[i]
+        i += 1u64
+        if report.len() < 17u64 { continue }
+        let animation = report[1u64..9u64] == b"CRT\x00\x00ANI"
+        if !animation && report[1u64..9u64] != b"CRT\x00\x00BAT" { continue }
+        // The reports with the data of the transfer.
+        let length = be_u32_at(report, 9u64)
+        let got: u64 = 0u64
+        while got < length && i < writes.len() {
+            got += writes[i].len() - 1u64
+            i += 1u64
+        }
+        order.push((report[13], animation))
+    }
+    order
+}
+
+priv fn take_writes(m: std.sync.Mutex<oc.core.FakeHidState>) -> Vec<Vec<u8>> {
+    m.with { s => std.mem.replace(mut s.writes, []) }
+}
+
+/// The reports that the transport wrote to the fake stream, in the form of the reports of a
+/// HID device, and nothing stays in the stream. A frame is a report with no report ID and no
+/// zeros at the end.
+priv fn take_stream_writes(m: std.sync.Mutex<oc.core.FakeStreamState>) -> Vec<Vec<u8>> {
+    let frames = m.with { s => s.written_frames() }
+    m.with { s => s.written.clear() }
+    let out: Vec<Vec<u8>> = []
+    for f in frames {
+        if f.0 != oc.core.FRAME_REPORT { continue }
+        let report: Vec<u8> = Vec.with_capacity(1u64 + oc.core.PACKET_SIZE)
+        report.push(0u8)
+        report.push_bytes(f.1)
+        report.resize_u8(1u64 + oc.core.PACKET_SIZE, 0u8)
+        out.push(move report)
+    }
+    out
+}
+
+/// The model of the descriptor table that keeps frames.
+priv fn frames_descriptor() -> oc.core.Descriptor {
+    for d in oc.core.descriptors() {
+        if d.animation.is_some() { return d.clone() }
+    }
+    oc.core.descriptors()[0].clone()
+}
+
+/// The state of a fake stream with a device of the model that keeps frames.
+priv fn pad_stream() -> oc.core.FakeStreamState {
+    let s = oc.core.FakeStreamState.new()
+    s.answers = .Some(b"macrodeck 1".to_vec())
+    s
+}
+
+/// The devices on streams: the model that keeps frames, at a serial port.
+priv fn make_frames_devices() -> oc.core.StreamDevices {
+    let out = oc.core.StreamDevices.new()
+    out.add(frames_descriptor(), "serial")
+    out
+}
+
+/// An engine that starts with the model `descriptor`, after one poll: a device that is there
+/// is connected and drawn.
+priv fn make_frames_engine(
+    dir: str,
+    descriptor: oc.core.Descriptor,
+) -> Engine needs { std.sys.Fs, oc.core.HidTransport, oc.core.SleepClock, TextRenderer } {
+    let eng = Engine.new(oc.core.Link.new(), ProfilesDir.new(dir.clone()), descriptor, make_test_icons(), [])
+    eng.poll(10u64)
+    let _ = eng.drain_events()
+    eng
+}
+
+priv fn face(number: u8) -> oc.core.SurfaceId {
+    oc.core.SurfaceId.new(.KeyFace, number)
+}
+
+/// The slot of the surface `id` of the model `d`.
+priv fn slot_of(d: oc.core.Descriptor, id: oc.core.SurfaceId) -> u8 {
+    for surface in d.surfaces {
+        if surface.id == id { return surface.slot ?? 0u8 }
+    }
+    0u8
+}
+
+/// The slots of the model `d`, in order.
+priv fn all_slots(d: oc.core.Descriptor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for surface in d.slot_surfaces() { out.push(surface.slot ?? 0u8) }
+    out.sort()
+    out
+}
+
+/// True if the pixel at the middle of `img` has the colour `rgb`. The image was a JPEG, thus
+/// a value can be different by a small number.
+priv fn middle_is(img: image.Image, rgb: [u8; 3]) -> bool {
+    if img.w == 0u32 { return false }
+    let px = oc.core.get_rgb(img, img.w / 2u32, img.h / 2u32)
+    for k in 0u64..3u64 {
+        let d = if px[k] > rgb[k] { px[k] - rgb[k] } else { rgb[k] - px[k] }
+        if d > 4u8 { break false }
+    } else {
+        true
+    }
+}
+
+/// The image of the newest `Surface` event for `id` in `events`.
+priv fn last_surface_image(events: [Event], id: oc.core.SurfaceId) -> Option<image.Image> {
+    let out: Option<image.Image> = .None
+    for ev in events {
+        if ev is .Surface(ss) && ss.id == id {
+            out = .Some(image.Image { w: ss.image.w, h: ss.image.h, pixels: ss.image.pixels.clone() })
+        }
+    }
+    out
+}
+
+priv fn problem_count(events: [Event]) -> u64 {
+    let n: u64 = 0u64
+    for ev in events {
+        if ev is .Problem(_) { n += 1u64 }
+    }
+    n
+}
+
+/// Write a GIF file with `frames` frames of `ms` milliseconds in `dir`, and return its path.
+/// Frame `i` has the red value `10 * (i % 16 + 1)`.
+priv fn gif_file(dir: str, frames: u64, ms: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let delays: Vec<u64> = []
+    for _ in 0u64..frames { delays.push(ms) }
+    let path = std.path.join(dir, "animation-${frames}-${ms}.gif")
+    std.sys.Fs.write(path, oc.core.sample_gif(32u16, delays))?
+    path
+}
+
+test "an animated file goes to the model that keeps frames as an animation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-eng-ani-")?
+        defer drop_tempdir_e(move td)
+        let file = gif_file(td.path(), 3u64, 120u64)?
+        let many = gif_file(td.path(), 40u64, 50u64)?
+        let profiles = std.path.join(td.path(), "profiles")
+        let pad = frames_descriptor()
+        let hid_state = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_mu(move hid_state)
+        let clk_state = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clk_mu(move clk_state)
+        let st = std.sync.Mutex.new(pad_stream())
+        defer drop_stream_mu(move st)
+        let pads = oc.core.StreamBox.new(make_frames_devices())
+        defer pads.release()
+
+        provide {
+            oc.core.HidTransport.Fake(hid_state),
+            oc.core.HidTransport.WithStreams(pads),
+            oc.core.ByteStream.Fake(st),
+            oc.core.SleepClock.Fake(clk_state),
+            TextRenderer.Bitmap,
+        } {
+            {
+                let eng = make_frames_engine(profiles, pad)
+                assert eng.link.is_connected()
+                assert eng.active_profile().model == pad.model
+                let _ = take_stream_writes(st)
+
+                assert eng.command(.SetImage { surface: face(2u8), path: .Some(file.clone()) })
+                let (sent, stills) = sent_animations(take_stream_writes(st))
+                // Only the animation goes to the device.
+                assert stills.is_empty()
+                assert sent.len() == 1u64
+                assert sent[0].slot == slot_of(pad, face(2u8))
+                assert sent[0].delay_ms == 120u16
+                assert sent[0].frames.len() == 3u64
+                for index in 0u64..3u64 {
+                    assert sent[0].frames[index].w == 128u32 && sent[0].frames[index].h == 128u32
+                    assert middle_is(sent[0].frames[index], [(10u64 * (index + 1u64)).to_u8(), 0u8, 0u8])
+                }
+                // The shell gets the still image: the first frame.
+                let events = eng.drain_events()
+                let .Some(still) = last_surface_image(events, face(2u8)) else { assert false; let _ = eng.finish(); return }
+                assert middle_is(still, [10u8, 0u8, 0u8])
+                assert problem_count(events) == 0u64
+
+                // A change of the surface sends the animation again, with the change.
+                assert eng.command(.SetLabel { surface: face(2u8), label: .Some("GO") })
+                let (sent, stills) = sent_animations(take_stream_writes(st))
+                assert stills.is_empty()
+                assert sent.len() == 1u64
+                assert sent[0].frames.len() == 3u64
+                // A change of a different surface sends no animation.
+                assert eng.command(.SetColor { surface: face(5u8), color: .Some(Color.rgb(0u8, 255u8, 0u8)) })
+                let (sent, stills) = sent_animations(take_stream_writes(st))
+                assert sent.is_empty()
+                assert stills == [slot_of(pad, face(5u8))]
+                // A command that changes nothing on the surface sends nothing.
+                assert eng.command(.SetColor { surface: face(5u8), color: .Some(Color.rgb(0u8, 255u8, 0u8)) })
+                assert take_stream_writes(st).is_empty()
+
+                // A file with many frames gives the frames that the device keeps: 40 frames of
+                // 50 ms are 2 000 ms, thus 24 frames of 83 ms.
+                assert eng.command(.SetImage { surface: face(1u8), path: .Some(many.clone()) })
+                let (sent, _) = sent_animations(take_stream_writes(st))
+                assert sent.len() == 1u64
+                assert sent[0].slot == slot_of(pad, face(1u8))
+                assert sent[0].frames.len() == 24u64
+                assert sent[0].delay_ms == 83u16
+
+                // A surface with no image gets a still image again.
+                assert eng.command(.SetImage { surface: face(1u8), path: .None })
+                let (sent, stills) = sent_animations(take_stream_writes(st))
+                assert sent.is_empty()
+                assert stills == [slot_of(pad, face(1u8))]
+                assert problem_count(eng.drain_events()) == 0u64
+
+                // A second key with an animation, for the full draw below.
+                assert eng.command(.SetImage { surface: face(4u8), path: .Some(file.clone()) })
+                let (sent, stills) = sent_animations(take_stream_writes(st))
+                assert stills.is_empty()
+                assert sent.len() == 1u64 && sent[0].slot == slot_of(pad, face(4u8))
+                let _ = eng.finish()
+            }
+            let _ = take_stream_writes(st)
+
+            // The animations show again after a new start of the engine. The full draw has a
+            // still image for each surface first, also for the 2 keys with an animation: no key
+            // stays empty during the transfer of an animation. The animations follow.
+            {
+                let again = start_descriptor(ProfilesDir.new(profiles.clone()))
+                assert again.model == pad.model
+                let eng = make_frames_engine(profiles, again)
+                let writes = take_stream_writes(st)
+                let (sent, stills) = sent_animations(writes)
+                assert sent.len() == 2u64
+                let film_slots: Vec<u8> = [sent[0].slot, sent[1].slot]
+                film_slots.sort()
+                let wanted: Vec<u8> = [slot_of(pad, face(2u8)), slot_of(pad, face(4u8))]
+                wanted.sort()
+                assert film_slots == wanted
+                assert sent[0].frames.len() == 3u64
+                stills.sort()
+                assert stills == all_slots(pad)
+                let order = sent_order(writes)
+                assert order.len() == stills.len() + 2u64
+                for index in 0u64..stills.len() {
+                    assert !order[index].1
+                }
+                assert order[stills.len()].1 && order[stills.len() + 1u64].1
+                let _ = eng.finish()
+            }
+            // No report of the pad goes to a HID interface.
+            assert hid_state.with { s => s.writes.is_empty() && s.open_count == 0u64 }
+        }
+    }
+}
+
+test "a model that keeps no frames gets the first frame of an animated file as a still image" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-eng-ani-n4-")?
+        defer drop_tempdir_e(move td)
+        let file = gif_file(td.path(), 3u64, 120u64)?
+        let h = oc.core.FakeHidState.new()
+        h.devices = [make_test_found()]
+        let hid_state = std.sync.Mutex.new(move h)
+        defer drop_hid_mu(move hid_state)
+        let clk_state = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clk_mu(move clk_state)
+
+        provide { oc.core.HidTransport.Fake(hid_state), oc.core.SleepClock.Fake(clk_state), TextRenderer.Bitmap } {
+            let eng = make_engine_at(std.path.join(td.path(), "profiles"), [])
+            eng.poll(10u64)
+            let _ = eng.drain_events()
+            assert eng.descriptor.animation.is_none()
+            let _ = take_writes(hid_state)
+            assert eng.command(.SetImage { surface: face(3u8), path: .Some(file.clone()) })
+            let (sent, stills) = sent_animations(take_writes(hid_state))
+            assert sent.is_empty()
+            assert stills == [slot_of(eng.descriptor, face(3u8))]
+            let events = eng.drain_events()
+            let .Some(still) = last_surface_image(events, face(3u8)) else { assert false; let _ = eng.finish(); return }
+            assert middle_is(still, [10u8, 0u8, 0u8])
+            assert problem_count(events) == 0u64
+            let _ = eng.finish()
+        }
+    }
+}
+
+test "a film that is too large for the device gives one message and the still image" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-eng-big-")?
+        defer drop_tempdir_e(move td)
+        let file = gif_file(td.path(), 3u64, 120u64)?
+        let hid_state = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_mu(move hid_state)
+        let clk_state = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clk_mu(move clk_state)
+        let st = std.sync.Mutex.new(pad_stream())
+        defer drop_stream_mu(move st)
+        let pads = oc.core.StreamBox.new(make_frames_devices())
+        defer pads.release()
+
+        provide {
+            oc.core.HidTransport.Fake(hid_state),
+            oc.core.HidTransport.WithStreams(pads),
+            oc.core.ByteStream.Fake(st),
+            oc.core.SleepClock.Fake(clk_state),
+            TextRenderer.Bitmap,
+        } {
+            // The model with a transfer that has no room for one frame. The engine keeps the
+            // descriptor of its start for a device with the same name and model.
+            let small = frames_descriptor()
+            small.animation = .Some(oc.core.AnimationSupport { max_frames: 24u8, max_bytes: 64u32 })
+            let eng = make_frames_engine(std.path.join(td.path(), "profiles"), small)
+            assert eng.link.is_connected()
+            assert eng.descriptor.animation == small.animation
+            let _ = take_stream_writes(st)
+
+            // The device gets the still image, and the user gets one message.
+            assert eng.command(.SetImage { surface: face(2u8), path: .Some(file.clone()) })
+            let (sent, stills) = sent_animations(take_stream_writes(st))
+            assert sent.is_empty()
+            assert stills == [slot_of(small, face(2u8))]
+            let events = eng.drain_events()
+            assert problem_count(events) == 1u64
+            let .Some(still) = last_surface_image(events, face(2u8)) else { assert false; let _ = eng.finish(); return }
+            assert middle_is(still, [10u8, 0u8, 0u8])
+
+            // A draw of a different surface gives no second message for the same film.
+            assert eng.command(.SetColor { surface: face(5u8), color: .Some(Color.rgb(0u8, 255u8, 0u8)) })
+            let (sent, stills) = sent_animations(take_stream_writes(st))
+            assert sent.is_empty()
+            assert stills == [slot_of(small, face(5u8))]
+            assert problem_count(eng.drain_events()) == 0u64
+
+            // A different film of the surface is a new try, and a new message.
+            assert eng.command(.SetLabel { surface: face(2u8), label: .Some("GO") })
+            let (sent, stills) = sent_animations(take_stream_writes(st))
+            assert sent.is_empty()
+            assert stills == [slot_of(small, face(2u8))]
+            assert problem_count(eng.drain_events()) == 1u64
+            let _ = eng.finish()
+        }
+    }
+}
+
+test "a device of a model that keeps no frames gets no film, and the film shows again on the model that keeps frames" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-eng-ani-model-")?
+        defer drop_tempdir_e(move td)
+        let file = gif_file(td.path(), 3u64, 120u64)?
+        let pad = frames_descriptor()
+        let hid_state = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_mu(move hid_state)
+        let clk_state = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clk_mu(move clk_state)
+        let st = std.sync.Mutex.new(pad_stream())
+        defer drop_stream_mu(move st)
+        let pads = oc.core.StreamBox.new(make_frames_devices())
+        defer pads.release()
+
+        provide {
+            oc.core.HidTransport.Fake(hid_state),
+            oc.core.HidTransport.WithStreams(pads),
+            oc.core.ByteStream.Fake(st),
+            oc.core.SleepClock.Fake(clk_state),
+            TextRenderer.Bitmap,
+        } {
+            let eng = make_frames_engine(std.path.join(td.path(), "profiles"), pad)
+            assert eng.command(.SetImage { surface: face(2u8), path: .Some(file.clone()) })
+            let (sent, _) = sent_animations(take_stream_writes(st))
+            assert sent.len() == 1u64
+
+            // The device goes away. A HID device of a model that keeps no frames connects: it
+            // gets a still image for each surface, and no animation.
+            st.with { s =>
+                s.closed = true
+                s.present = false
+            }
+            eng.poll(10u64)
+            assert !eng.link.is_connected()
+            hid_state.with { s => s.devices = [make_test_found()] }
+            clk_state.with { c => c.now_ns += 2u64 * oc.core.RETRY_INTERVAL_NS }
+            eng.poll(10u64)
+            assert eng.link.is_connected()
+            assert eng.descriptor.animation.is_none()
+            let (sent, stills) = sent_animations(take_writes(hid_state))
+            assert sent.is_empty()
+            stills.sort()
+            assert stills == all_slots(eng.descriptor)
+
+            // That device goes away, and the first device connects again: its profile has the
+            // animated file, and the full draw has the animation after the still images.
+            hid_state.with { s => s.disconnected = true }
+            eng.poll(10u64)
+            assert !eng.link.is_connected()
+            hid_state.with { s =>
+                s.disconnected = false
+                s.devices = []
+            }
+            st.with { s =>
+                s.closed = false
+                s.present = true
+                s.written.clear()
+            }
+            clk_state.with { c => c.now_ns += 2u64 * oc.core.RETRY_INTERVAL_NS }
+            eng.poll(10u64)
+            assert eng.link.is_connected()
+            assert eng.active_profile().model == pad.model
+            let writes = take_stream_writes(st)
+            let (sent, stills) = sent_animations(writes)
+            assert sent.len() == 1u64
+            assert sent[0].slot == slot_of(pad, face(2u8))
+            assert sent[0].frames.len() == 3u64
+            stills.sort()
+            assert stills == all_slots(pad)
+            let order = sent_order(writes)
+            assert order.len() == stills.len() + 1u64
+            assert order[stills.len()].1
+            let _ = eng.finish()
+        }
+    }
+}

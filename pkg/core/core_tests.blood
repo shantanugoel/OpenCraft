@@ -30,6 +30,7 @@ priv fn make_found(known: bool, usage_page: u16, iface: i32) -> Found {
         usage_page,
         interface: iface,
         path: "test-path-${iface}-${usage_page}",
+        stream_model: .None,
     }
 }
 
@@ -92,7 +93,7 @@ test "protocol command byte parity" {
 
 test "n4 pro descriptor layout and uniqueness" {
     let all = descriptors()
-    assert all.len() == 3u64
+    assert all.len() == 4u64
     let d = find_descriptor(0x5548u16, 0x1023u16)
     assert d.is_some()
     let .Some(desc) = d else { return }

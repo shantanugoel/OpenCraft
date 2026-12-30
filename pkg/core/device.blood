@@ -193,18 +193,54 @@ pub struct SettingsSupport {
     pub haptic: bool,
 }
 
+/// Facts of a model that the computer reaches on a stream of bytes (a serial port, or a TCP
+/// port for a simulator), not on USB HID. See `stream.blood`.
+@derive(Eq, Show)
+pub struct StreamLink {
+    /// The environment variable with the address of the device: see `StreamAddress`. With no
+    /// value, the address is `default_address`. With the value `off`, OpenCraft does not look
+    /// for a device of the model. See `StreamLink.address_text`.
+    pub address_variable: str,
+    /// The address when the environment variable has no value. The empty text: OpenCraft looks
+    /// for a device of the model only when the variable has an address.
+    pub default_address: str,
+    /// The version text of a device of the model starts with this text.
+    pub version_start: str,
+    /// For the address `serial`: the serial port of the device has this text in its name, in
+    /// upper case or lower case.
+    pub port_text: str,
+}
+
+/// What a device model can do with an animation on a surface: the device keeps the frames and
+/// shows them by itself. See `animation.blood` and `Device.send_animation`.
+@derive(Copy, Eq, Show)
+pub struct AnimationSupport {
+    /// The largest number of frames for one surface. With this number on each surface, the
+    /// device has memory for all of them.
+    pub max_frames: u8,
+    /// The largest size of the data of one animation transfer, in bytes.
+    pub max_bytes: u32,
+}
+
 /// Static data describing one device model.
 /// All model-specific facts live exclusively in the descriptor table below
 /// (architecture rule 4).
 pub struct Descriptor {
     pub name: str,
     pub model: str,
+    /// The USB identity of a HID model. A model with `stream` has no USB identity of a HID
+    /// device: the two values are 0, and no HID interface gets its descriptor.
     pub vid: u16,
     pub pid: u16,
     pub packet_size: u64,
     pub surfaces: Vec<Surface>,
     pub controls: Vec<Control>,
     pub settings: SettingsSupport,
+    /// `.Some`: the model is not a HID device. The computer reaches it on a stream of bytes.
+    pub stream: Option<StreamLink>,
+    /// `.Some`: the model shows an animation on a surface by itself. `.None`: the model shows
+    /// only still images, as the models of the StreamDock protocol do.
+    pub animation: Option<AnimationSupport>,
 }
 
 pub fn Descriptor.surface(d: Descriptor, id: SurfaceId) -> Option<Surface> {
@@ -414,6 +450,107 @@ priv const N4PRO_SETTINGS: SettingsSupport = SettingsSupport {
     haptic: true,
 }
 
+// The macrodeck: a pad with 6 keys that each have a display, and 3 knobs. The pad obeys the
+// StreamDock commands, but it is not a HID device: the computer reaches it on a stream of bytes.
+// The pad also has a touch display that it draws by itself. That display is not a surface, and
+// OpenCraft does not operate it.
+
+/// Key face `number` in slot `number`. Each key has its own display of 128 x 128 pixels, so the
+/// position is only the place of the key face in the picture of the pad.
+priv fn macrodeck_key_face(number: u8, x: u16, y: u16) -> Surface {
+    Surface {
+        id: SurfaceId.new(.KeyFace, number),
+        slot: .Some(number),
+        x,
+        y,
+        width: 128u16,
+        height: 128u16,
+        format: .Jpeg,
+        rotation: .Deg0,
+    }
+}
+
+/// Keys 4 to 6 are the rear row, from left to right. Keys 1 to 3 are the front row.
+priv fn macrodeck_surfaces() -> Vec<Surface> {
+    [
+        macrodeck_key_face(1u8, 0u16, 160u16),
+        macrodeck_key_face(2u8, 160u16, 160u16),
+        macrodeck_key_face(3u8, 320u16, 160u16),
+        macrodeck_key_face(4u8, 0u16, 0u16),
+        macrodeck_key_face(5u8, 160u16, 0u16),
+        macrodeck_key_face(6u8, 320u16, 0u16),
+    ]
+}
+
+priv fn macrodeck_key(number: u8, row: u8, column: u8) -> Control {
+    Control {
+        number,
+        codes: .Key { code: number },
+        position: Position { row, column },
+        surface: .Some(SurfaceId.new(.KeyFace, number)),
+        feedback_surface: .None,
+    }
+}
+
+/// A knob has no surface for feedback. On the pad, the knobs are in one column at the right of
+/// the keys, with knob 1 at the front. The descriptor gives them as one row, with knob 1 at the
+/// left.
+priv fn macrodeck_knob(number: u8) -> Control {
+    Control {
+        number,
+        codes: .Knob {
+            turn_left: 0x10u8 + number,
+            turn_right: 0x20u8 + number,
+            push: 0x30u8 + number,
+        },
+        position: Position { row: 1u8, column: number },
+        surface: .None,
+        feedback_surface: .None,
+    }
+}
+
+priv fn macrodeck_controls() -> Vec<Control> {
+    [
+        macrodeck_key(1u8, 2u8, 1u8),
+        macrodeck_key(2u8, 2u8, 2u8),
+        macrodeck_key(3u8, 2u8, 3u8),
+        macrodeck_key(4u8, 1u8, 1u8),
+        macrodeck_key(5u8, 1u8, 2u8),
+        macrodeck_key(6u8, 1u8, 3u8),
+        macrodeck_knob(1u8),
+        macrodeck_knob(2u8),
+        macrodeck_knob(3u8),
+    ]
+}
+
+priv fn macrodeck() -> Descriptor {
+    Descriptor {
+        name: "Macrodeck",
+        model: "macrodeck",
+        vid: 0u16,
+        pid: 0u16,
+        packet_size: PACKET_SIZE,
+        surfaces: macrodeck_surfaces(),
+        controls: macrodeck_controls(),
+        settings: SettingsSupport {
+            lowest_brightness: 5u8,
+            knob_lights: 0u8,
+            haptic: false,
+        },
+        stream: .Some(StreamLink {
+            address_variable: "OPENCRAFT_MACRODECK",
+            // The pad on USB. OpenCraft opens a serial port only if its name has `port_text`.
+            default_address: "serial",
+            version_start: "macrodeck",
+            port_text: "macrodeck",
+        }),
+        // The pad keeps the frames of each animation with no compression: 32 KiB for one frame
+        // of a key. It has 5 MiB for all frames. 24 frames on each of the 6 keys are 4.5 MiB.
+        // One transfer has at most 1 MiB of data.
+        animation: .Some(AnimationSupport { max_frames: 24u8, max_bytes: 1048576u32 }),
+    }
+}
+
 /// Build the full descriptor table of supported models.
 pub fn descriptors() -> Vec<Descriptor> {
     let surfaces = n4pro_surfaces()
@@ -428,6 +565,8 @@ pub fn descriptors() -> Vec<Descriptor> {
             surfaces: surfaces.clone(),
             controls: controls.clone(),
             settings: N4PRO_SETTINGS,
+            stream: .None,
+            animation: .None,
         },
         Descriptor {
             name: "StreamDock N4 Pro (0x1008)",
@@ -438,6 +577,8 @@ pub fn descriptors() -> Vec<Descriptor> {
             surfaces: surfaces.clone(),
             controls: controls.clone(),
             settings: N4PRO_SETTINGS,
+            stream: .None,
+            animation: .None,
         },
         Descriptor {
             name: "StreamDock N4 Pro (0x1021)",
@@ -448,7 +589,10 @@ pub fn descriptors() -> Vec<Descriptor> {
             surfaces: move surfaces,
             controls: move controls,
             settings: N4PRO_SETTINGS,
+            stream: .None,
+            animation: .None,
         },
+        macrodeck(),
     ]
 }
 
@@ -476,14 +620,30 @@ pub fn is_vendor_usage_page(usage_page: u16) -> bool {
     false
 }
 
-/// Find a descriptor for `vid:pid` in a custom table.
+/// Find a descriptor for `vid:pid` in a custom table. A model on a stream has no USB identity
+/// of a HID device, thus the function does not give its descriptor.
 pub fn find_descriptor_in(table: [Descriptor], vid: u16, pid: u16) -> Option<Descriptor> {
     for d in table {
-        if d.vid == vid && d.pid == pid {
+        if d.stream.is_none() && d.vid == vid && d.pid == pid {
             return .Some(d.clone())
         }
     }
     .None
+}
+
+/// Find the descriptor of the model `model` on a stream in a custom table.
+pub fn find_stream_descriptor_in(table: [Descriptor], model: str) -> Option<Descriptor> {
+    for d in table {
+        if d.stream.is_some() && d.model == model {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+/// Find the descriptor of the model `model` on a stream in the built-in descriptor table.
+pub fn find_stream_descriptor(model: str) -> Option<Descriptor> {
+    find_stream_descriptor_in(descriptors(), model)
 }
 
 /// Find a descriptor for `vid:pid` in the built-in descriptor table.

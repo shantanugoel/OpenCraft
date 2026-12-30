@@ -60,6 +60,8 @@ a phase forces a decision. Do not write a record for a decision that can wait.
 | [0042](0042-gesture-timers.md) | The engine makes the long press, the double press, and the hold with timers, and a key can have two faces | Accepted. 0043 makes schema version 8. |
 | [0043](0043-faces-fonts-and-schema-8.md) | Installed fonts, label styles, image crop, the clock handler, and profile schema 8 | Accepted |
 | [0044](0044-blood-replaces-rust.md) | The Blood implementation replaces the Rust implementation | Accepted |
+| [0048](0048-device-model-on-a-stream-of-bytes.md) | A device model can be on a stream of bytes: a serial port, or a TCP port for a simulator | Proposed |
+| [0049](0049-animation-on-a-surface.md) | A device that keeps frames shows an animation on a surface | Proposed |
 
 ## Template
 

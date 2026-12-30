@@ -1,0 +1,197 @@
+namespace oc.core
+
+// The frames of an animation, from an animated image file.
+//
+// A model whose descriptor has `animation` can show an animation on a surface: it keeps the
+// frames and shows them by itself (see `Device.send_animation`). `read_animation` makes the
+// frames from the data of a file. It reads an animated GIF.
+//
+// The device shows each frame for the same time, and it has memory for a small number of
+// frames. A file can have a different time for each frame, and many frames. Thus
+// `read_animation` takes the frames at equal intervals of the time of the file: the animation
+// keeps its length, and a file with too many frames loses some of them.
+
+/// The frames of an animation. Each frame shows for `delay_ms`.
+pub struct Animation {
+    /// The frames, in the sequence in which they show, as RGBA8 images. Each frame is the full
+    /// picture, not only the part that changed. There are 2 frames at least.
+    pub frames: Vec<image.Image>,
+    /// The time for which each frame shows, in milliseconds, for the animation command: 1 at
+    /// least.
+    pub delay_ms: u16,
+}
+
+/// A file gives a frame time of 0 or of a few milliseconds when it wants the usual speed. Web
+/// browsers show such a frame for 100 milliseconds, and so does this file.
+priv const SHORTEST_DELAY_MS: u64 = 10u64
+priv const USUAL_DELAY_MS: u64 = 100u64
+
+/// `read_animation` reads at most this number of frames of a file. The frames after it do not
+/// show.
+priv const SOURCE_FRAME_LIMIT: u64 = 2000u64
+
+/// Which frames of a file show, and for how long each one shows, in milliseconds. `delays` has
+/// the time of each frame of the file, in milliseconds, and it has 1 frame at least.
+///
+/// The result has `max_frames` frames at most. The frames are at equal intervals of the time
+/// of the file: frame `i` of the result is the frame of the file that shows at the middle of
+/// interval `i`. A file with equal frame times and no more than `max_frames` frames keeps each
+/// frame and its time.
+pub fn pick_frames(delays: [u64], max_frames: u64) -> (Vec<u64>, u64) {
+    let picks: Vec<u64> = []
+    if delays.is_empty() || max_frames == 0u64 {
+        return (move picks, 1u64)
+    }
+    let count = std.num.min(delays.len(), max_frames)
+    let total: u64 = 0u64
+    for d in delays { total += d }
+    let source: u64 = 0u64
+    let source_end = delays[0]
+    for i in 0u64..count {
+        // The middle of interval `i` is at `(i + 0.5) * total / count`. The two sides of the
+        // comparison have the factor `2 * count`, so that the numbers are integers.
+        let at = (2u64 * i + 1u64) * total
+        while at >= source_end * 2u64 * count && source + 1u64 < delays.len() {
+            source += 1u64
+            source_end += delays[source]
+        }
+        picks.push(source)
+    }
+    (move picks, std.num.max(total / count, 1u64))
+}
+
+/// `img`, made smaller if a side is longer than `max_side`. `max_side` 0 is no limit.
+priv fn fit_frame(img: view image.Image, max_side: u32) -> image.Image fails { image.Error } {
+    let longest = std.num.max(img.w, img.h)
+    if longest <= max_side || max_side == 0u32 {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    let w = std.num.max(img.w.to_u64() * max_side.to_u64() / longest.to_u64(), 1u64)
+    let h = std.num.max(img.h.to_u64() * max_side.to_u64() / longest.to_u64(), 1u64)
+    image.resample(img, w.to_u32(), h.to_u32(), .Bilinear)?
+}
+
+/// True: `data` is the data of a GIF file.
+priv fn is_gif(data: [u8]) -> bool {
+    data.len() >= 6u64 && (data[0u64..6u64] == b"GIF87a" || data[0u64..6u64] == b"GIF89a")
+}
+
+/// The time of each frame of the GIF `data`, in milliseconds, for `SOURCE_FRAME_LIMIT` frames
+/// at most.
+priv fn frame_delays(data: [u8], limit: u64) -> Vec<u64> fails { image.Error } {
+    let delays: Vec<u64> = []
+    let reader = image.gif_open(data, image.Caps.default())?
+    while delays.len() < limit {
+        let .Some(frame) = image.gif_next(data, mut reader)? else { break }
+        let ms = frame.delay_ms.to_u64()
+        delays.push(if ms <= SHORTEST_DELAY_MS { USUAL_DELAY_MS } else { ms })
+    }
+    delays
+}
+
+/// True if `data` is an image file with 2 frames or more that `read_animation` can read. The
+/// function reads the first 2 frames only.
+pub fn is_animation(data: [u8]) -> bool {
+    if !is_gif(data) { return false }
+    let delays = try { frame_delays(data, 2u64)? } catch { _ => return false }
+    delays.len() == 2u64
+}
+
+/// Make an animation from the data of an image file.
+///
+/// - `max_frames`: the animation has at most this number of frames (2 at least).
+/// - `max_side`: a frame that is wider or higher than this becomes smaller, with its
+///   proportion.
+///
+/// `.None`: the data is a still image, or it is not an image that this function reads. An
+/// animated file that has an error gives the error.
+pub fn read_animation(data: [u8], max_frames: u64, max_side: u32) -> Option<Animation> fails { image.Error } {
+    if !is_gif(data) { return .None }
+    // First read the time of each frame. Then read the file again and keep only the frames
+    // that show, so the memory is for those frames only.
+    let delays = frame_delays(data, SOURCE_FRAME_LIMIT)?
+    if delays.len() < 2u64 {
+        return .None
+    }
+    let (picks, delay_ms) = pick_frames(delays, std.num.max(max_frames, 2u64))
+    let kept: Vec<image.Image> = Vec.with_capacity(picks.len())
+    let next: u64 = 0u64
+    let reader = image.gif_open(data, image.Caps.default())?
+    let index: u64 = 0u64
+    while next < picks.len() {
+        let .Some(_) = image.gif_next(data, mut reader)? else { break }
+        if picks[next] == index {
+            let frame = fit_frame(reader.frame(), max_side)?
+            // Unequal frame times can pick one frame of the file 2 times.
+            while next < picks.len() && picks[next] == index {
+                kept.push(image.Image { w: frame.w, h: frame.h, pixels: frame.pixels.clone() })
+                next += 1u64
+            }
+        }
+        index += 1u64
+    }
+    if kept.len() < 2u64 {
+        return .None
+    }
+    .Some(Animation { frames: move kept, delay_ms: std.num.min(delay_ms, 65535u64).to_u16() })
+}
+
+/// For tests: the data of a GIF file of `side` × `side` pixels with one frame for each entry
+/// of `delays_ms`. Frame `i` has one colour with the red value `10 * (i % 16 + 1)`, and shows
+/// for `delays_ms[i]` milliseconds (the file keeps 1/100 s).
+pub fn sample_gif(side: u16, delays_ms: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    out.push((side & 0xFFu16).to_u8())
+    out.push((side >> 8u16).to_u8())
+    out.push((side & 0xFFu16).to_u8())
+    out.push((side >> 8u16).to_u8())
+    // A global colour table of 16 colours, 8 bits for each part of a colour.
+    out.push(0xF3u8)
+    out.push(0u8)
+    out.push(0u8)
+    for i in 0u64..16u64 {
+        out.push((10u64 * (i + 1u64)).to_u8())
+        out.push(0u8)
+        out.push(0u8)
+    }
+    let pixels = side.to_u64() * side.to_u64()
+    for i in 0u64..delays_ms.len() {
+        // The graphic control extension has the time of the frame.
+        let cs = delays_ms[i] / 10u64
+        out.push_bytes([0x21u8, 0xF9u8, 0x04u8, 0x00u8, (cs & 0xFFu64).to_u8(), ((cs >> 8u64) & 0xFFu64).to_u8(), 0x00u8, 0x00u8])
+        out.push_bytes([0x2Cu8, 0u8, 0u8, 0u8, 0u8])
+        out.push((side & 0xFFu16).to_u8())
+        out.push((side >> 8u16).to_u8())
+        out.push((side & 0xFFu16).to_u8())
+        out.push((side >> 8u16).to_u8())
+        out.push(0u8)
+        // The image data: codes of 5 bits, low bit first. A clear code (16) is before each
+        // pixel, thus the code size does not change. The last code is the end code (17).
+        out.push(4u8)
+        let data: Vec<u8> = []
+        let acc: u64 = 0u64
+        let bits: u64 = 0u64
+        for n in 0u64..(2u64 * pixels + 1u64) {
+            let code: u64 = if n == 2u64 * pixels { 17u64 } else if n % 2u64 == 0u64 { 16u64 } else { i % 16u64 }
+            acc = acc | (code << bits)
+            bits += 5u64
+            while bits >= 8u64 {
+                data.push((acc & 0xFFu64).to_u8())
+                acc = acc >> 8u64
+                bits -= 8u64
+            }
+        }
+        if bits > 0u64 { data.push((acc & 0xFFu64).to_u8()) }
+        let at: u64 = 0u64
+        while at < data.len() {
+            let end = std.num.min(at + 255u64, data.len())
+            out.push((end - at).to_u8())
+            out.push_bytes(data[at..end])
+            at = end
+        }
+        out.push(0u8)
+    }
+    out.push(0x3Bu8)
+    out
+}

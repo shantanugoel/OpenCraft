@@ -1,0 +1,99 @@
+namespace oc.stream
+
+/// The C functions of `src/stream_macos.c`. A stream is a file descriptor.
+pub extern service Native {
+    fn first_port(text: [u8], mut out: [u8]) -> i64 = "oc_stream_first_port"
+    fn open_serial(path: [u8], @ptr mut err_out: [i32]) -> i64 = "oc_stream_open_serial"
+    fn connect_tcp(host: [u8], port: u16, timeout_ms: u64, @ptr mut err_out: [i32]) -> i64 = "oc_stream_connect_tcp"
+    fn read(fd: i64, mut buf: [u8], timeout_ms: u64) -> i64 = "oc_stream_read"
+    fn write(fd: i64, data: [u8], timeout_ms: u64) -> i32 = "oc_stream_write"
+    fn close(fd: i64) -> () = "oc_stream_close"
+    fn test_pty(mut path_out: [u8], @ptr mut len_out: [i32]) -> i64 = "oc_stream_test_pty"
+    fn test_listen(@ptr mut port_out: [i32]) -> i64 = "oc_stream_test_listen"
+    fn test_accept(fd: i64, timeout_ms: u64) -> i64 = "oc_stream_test_accept"
+}
+
+/// The longest wait for a TCP connection.
+priv const CONNECT_LIMIT_MS: u64 = 300u64
+
+/// The longest time that a write blocks. After it, the device counts as gone.
+priv const WRITE_LIMIT_MS: u64 = 5000u64
+
+/// The result of a C function: nothing is at the address now.
+priv const ABSENT: i64 = -1
+/// The result of a C function: the port is there, and this process cannot have it.
+priv const BUSY: i64 = -2
+
+/// The path of the first serial port that has `text` in its name: see `oc_stream_first_port`.
+pub fn first_port(text: str) -> Option<str> needs { Native } {
+    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n = Native.first_port(std.bytes.of_str(text), mut buf.view_of_mut())
+    if n <= 0 {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(buf[0u64..n.to_u64()]))
+}
+
+priv fn open_port(path: str) -> Option<u64> needs { Native } fails { oc.core.DeviceError } {
+    let err_buf: [i32; 1] = [0]
+    let fd = Native.open_serial(std.bytes.of_str(path), mut err_buf)
+    if fd >= 0 {
+        return .Some(fd.to_u64())
+    }
+    if fd == ABSENT {
+        return .None
+    }
+    if fd == BUSY {
+        fail .PermissionDenied
+    }
+    fail .Transport { message: "cannot open the serial port ${path} (error ${err_buf[0]})" }
+}
+
+/// Live serial ports and TCP connections.
+pub layer ByteStream.Live: oc.core.ByteStream needs { Native } {
+    fn open(address: oc.core.StreamAddress, port_text: str) -> Option<u64> fails { oc.core.DeviceError } {
+        match address {
+            .Tcp { host, port } => {
+                let err_buf: [i32; 1] = [0]
+                let fd = Native.connect_tcp(std.bytes.of_str(host), port, CONNECT_LIMIT_MS, mut err_buf)
+                if fd >= 0 {
+                    .Some(fd.to_u64())
+                } else if fd == ABSENT {
+                    .None
+                } else {
+                    fail .Transport { message: "cannot connect to ${host}:${port} (error ${err_buf[0]})" }
+                }
+            },
+            .Serial { path } => open_port(path)?,
+            .FirstSerial => match first_port(port_text) {
+                .Some(path) => open_port(path)?,
+                .None => .None,
+            },
+        }
+    }
+
+    fn read_some(stream: u64, max: u64, timeout_ms: u64) -> Option<Vec<u8>> fails { oc.core.DeviceError } {
+        let buf: Vec<u8> = Vec.filled(max, 0u8)
+        let n = Native.read(stream.to_i64(), mut buf.view_of_mut(), timeout_ms)
+        if n == 0 {
+            .None
+        } else if n < 0 {
+            fail .Disconnected
+        } else {
+            .Some(buf[0u64..n.to_u64()].to_vec())
+        }
+    }
+
+    fn write_all(stream: u64, data: [u8]) -> () fails { oc.core.DeviceError } {
+        if data.is_empty() {
+            return
+        }
+        if Native.write(stream.to_i64(), data, WRITE_LIMIT_MS) != 0 {
+            fail .Disconnected
+        }
+    }
+
+    fn close(stream: u64) -> () {
+        Native.close(stream.to_i64())
+    }
+}

@@ -52,6 +52,7 @@ priv fn parse_device_list(tsv: str) -> Vec<oc.core.Found> {
             path: parts[4].clone(),
             product: parts[5].clone(),
             serial: move serial,
+            stream_model: .None,
         })
     }
     out
@@ -75,6 +76,10 @@ pub layer HidTransport.Live: oc.core.HidTransport needs { Native } {
     fn open(found: oc.core.Found) -> oc.core.HidHandle fails { oc.core.DeviceError } {
         // Double-check vendor interface rule before touching any IOKit open call.
         let _ = found.openable()?
+        // A device on a stream is not a HID interface.
+        if found.stream_model.is_some() {
+            fail .DeviceNotFound
+        }
         let err_buf: [i32; 1] = [0]
         let path_bytes = std.bytes.of_str(found.path)
         let id = Native.open(path_bytes, mut err_buf)

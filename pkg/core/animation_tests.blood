@@ -1,0 +1,174 @@
+namespace oc.core
+
+/// The number of the frame of `sample_gif` that `img` is, from 1.
+priv fn frame_number(img: image.Image) -> u8 {
+    get_rgb(img, 0u32, 0u32)[0] / 10u8
+}
+
+priv fn frame_numbers(animation: Animation) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for frame in animation.frames { out.push(frame_number(frame)) }
+    out
+}
+
+priv fn delays_of(count: u64, ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0u64..count { out.push(ms) }
+    out
+}
+
+test "the animation header has the length, the slot, the frames, and the time" {
+    // `ANI`, length (4 bytes, big-endian), slot, frames, time (2 bytes).
+    assert cmd_animation_header(0x0001_E240u32, 3u8, 24u8, 100u16) ==
+        [0u8, 67u8, 82u8, 84u8, 0u8, 0u8, 65u8, 78u8, 73u8, 0x00u8, 0x01u8, 0xE2u8, 0x40u8, 0x03u8, 0x18u8, 0x00u8, 0x64u8]
+}
+
+test "a small gif keeps each frame and its time" {
+    let .Some(animation) = read_animation(sample_gif(8u16, delays_of(5u64, 80u64)), 24u64, 256u32)? else { assert false; return }
+    assert frame_numbers(animation) == [1u8, 2u8, 3u8, 4u8, 5u8]
+    assert animation.delay_ms == 80u16
+    assert animation.frames[0].w == 8u32 && animation.frames[0].h == 8u32
+    // Each frame is the full picture, with no transparency.
+    assert animation.frames[4].pixels.len() == 8u64 * 8u64 * 4u64
+    assert get_rgb(animation.frames[4], 7u32, 7u32) == [50u8, 0u8, 0u8]
+    assert animation.frames[4].pixels[3] == 255u8
+}
+
+test "a gif with too many frames loses frames and keeps its length" {
+    let .Some(animation) = read_animation(sample_gif(8u16, delays_of(12u64, 50u64)), 4u64, 256u32)? else { assert false; return }
+    // 600 ms in 4 intervals of 150 ms. The middles are at 75, 225, 375, and 525 ms.
+    assert frame_numbers(animation) == [2u8, 5u8, 8u8, 11u8]
+    assert animation.delay_ms == 150u16
+}
+
+test "a long frame shows for more than one interval" {
+    // 100 + 300 ms in 2 intervals of 200 ms. The middles are at 100 and 300 ms, and the
+    // second frame shows at each of them.
+    assert pick_frames([100u64, 300u64], 24u64) == ([1u64, 1u64], 200u64)
+    // 300 + 100 ms: the first frame shows at 100 ms, the second at 300.
+    assert pick_frames([300u64, 100u64], 24u64).0 == [0u64, 1u64]
+    // Equal times and no more frames than the limit: each frame, and its time.
+    assert pick_frames([80u64, 80u64, 80u64], 24u64) == ([0u64, 1u64, 2u64], 80u64)
+    assert pick_frames([40u64], 24u64) == ([0u64], 40u64)
+    // The time of a frame is 1 ms at least.
+    assert pick_frames([0u64, 0u64], 24u64).1 == 1u64
+    assert pick_frames([], 24u64) == ([], 1u64)
+
+    let .Some(animation) = read_animation(sample_gif(8u16, [100u64, 300u64]), 24u64, 256u32)? else { assert false; return }
+    assert frame_numbers(animation) == [2u8, 2u8]
+    assert animation.delay_ms == 200u16
+}
+
+test "a frame time of zero is the usual time" {
+    let .Some(animation) = read_animation(sample_gif(8u16, [0u64, 0u64, 0u64]), 24u64, 256u32)? else { assert false; return }
+    assert animation.delay_ms == 100u16
+    assert frame_numbers(animation) == [1u8, 2u8, 3u8]
+}
+
+test "a large frame becomes smaller" {
+    let .Some(animation) = read_animation(sample_gif(64u16, [100u64, 100u64]), 24u64, 16u32)? else { assert false; return }
+    assert animation.frames[0].w == 16u32 && animation.frames[0].h == 16u32
+    assert animation.frames[1].w == 16u32 && animation.frames[1].h == 16u32
+    assert frame_numbers(animation) == [1u8, 2u8]
+    // No limit for the side.
+    let .Some(full) = read_animation(sample_gif(64u16, [100u64, 100u64]), 24u64, 0u32)? else { assert false; return }
+    assert full.frames[0].w == 64u32
+}
+
+test "a still image and other data are no animation" {
+    assert read_animation(sample_gif(8u16, [100u64]), 24u64, 256u32)?.is_none()
+    let png = image.png_encode(solid_image(4u32, 4u32, [1u8, 2u8, 3u8]))?
+    assert read_animation(png, 24u64, 256u32)?.is_none()
+    assert read_animation(b"this is not an image", 24u64, 256u32)?.is_none()
+    assert read_animation([], 24u64, 256u32)?.is_none()
+    assert is_animation(sample_gif(8u16, [100u64, 100u64]))
+    assert !is_animation(sample_gif(8u16, [100u64]))
+    assert !is_animation(png)
+    // An animated file that has an error gives the error.
+    let broken = sample_gif(8u16, [100u64, 100u64, 100u64])
+    let cut: Vec<u8> = broken[0u64..(broken.len() - 20u64)].to_vec()
+    assert (try { read_animation(cut, 24u64, 256u32)? }) is .Err(_)
+    assert !is_animation(cut[0u64..80u64])
+}
+
+/// The body of each report frame that the transport wrote to the fake stream.
+priv fn written_reports(m: std.sync.Mutex<FakeStreamState>) -> Vec<Vec<u8>> {
+    let frames = m.with { s => s.written_frames() }
+    let out: Vec<Vec<u8>> = []
+    for f in frames {
+        if f.0 == FRAME_REPORT { out.push(f.1.clone()) }
+    }
+    out
+}
+
+test "an animation goes to a slot as its header and its frames with their lengths" {
+    let hid_state = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.answers = .Some(b"macrodeck 1".to_vec())
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("serial"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let target = select_device(HidTransport.list_devices()?)?
+        {
+            let dev = Device.open(target)?
+            defer dev.close()
+            assert dev.descriptor.animation.is_some()
+            st.with { s => s.written.clear() }
+            let first: Vec<u8> = [1u8, 2u8, 3u8]
+            let second: Vec<u8> = Vec.filled(1500u64, 7u8)
+            dev.send_animation(2u8, [first.clone(), second.clone()], 100u16)?
+            let reports = written_reports(st)
+            // The data is 4 + 3 + 4 + 1500 bytes: the header, and then 2 reports. A frame has
+            // no report ID, and no zeros at the end.
+            assert reports.len() == 3u64
+            assert reports[0] ==
+                [67u8, 82u8, 84u8, 0u8, 0u8, 65u8, 78u8, 73u8, 0u8, 0u8, 0x05u8, 0xE7u8, 2u8, 2u8, 0u8, 100u8]
+            assert reports[1].len() == PACKET_SIZE
+            assert reports[1][0u64..11u64] == [0u8, 0u8, 0u8, 3u8, 1u8, 2u8, 3u8, 0u8, 0u8, 0x05u8, 0xDCu8]
+            assert reports[1][11u64] == 7u8 && reports[1][PACKET_SIZE - 1u64] == 7u8
+            assert reports[2] == Vec.filled(1511u64 - PACKET_SIZE, 7u8)
+
+            // An animation needs 1 to 255 frames, and a slot of the model.
+            assert (try { dev.send_animation(2u8, [], 100u16)? }) is .Err(.Transport { .. })
+            assert (try { dev.send_animation(9u8, [first.clone()], 100u16)? }) is .Err(.NoSuchSlot { slot: 9u8 })
+            assert written_reports(st).len() == 3u64
+        }
+        // No report of the animation goes to a HID interface.
+        assert hid_state.with { s => s.writes.is_empty() && s.open_count == 0u64 }
+    }
+}
+
+test "only a model with animation support takes an animation" {
+    // One model of the table keeps frames. Each model of the StreamDock protocol shows only
+    // still images.
+    let with: u64 = 0u64
+    for d in descriptors() {
+        if d.animation is .Some(support) {
+            with += 1u64
+            assert d.model == "macrodeck"
+            assert support.max_frames == 24u8
+            assert support.max_bytes == 1048576u32
+        }
+    }
+    assert with == 1u64
+
+    let st = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_mutex(move st)
+    provide { HidTransport.Fake(st) } {
+        let found = make_found(true, 0xFFA0u16, 0)
+        st.with { s => s.devices.push(found.clone()) }
+        {
+            let dev = Device.open(found)?
+            defer dev.close()
+            let frame: Vec<u8> = [1u8]
+            assert (try { dev.send_animation(1u8, [frame], 100u16)? }) is .Err(.Transport { .. })
+            assert st.with { s => s.writes.is_empty() }
+        }
+    }
+}

@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "oc.core" }
         Dep { name: "oc.hid", allow_ffi: true }
+        Dep { name: "oc.stream", allow_ffi: true }
         Dep { name: "oc.engine", caps: [.Fs, .Env, .Clock, .Random, .Scheduler, .Stdio] }
         Dep { name: "oc.text", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler, .Stdio] }
         Dep { name: "oc.actions", caps: [.Fs, .Env, .Clock, .Random, .Scheduler, .Stdio] }

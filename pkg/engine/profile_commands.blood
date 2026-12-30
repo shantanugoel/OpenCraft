@@ -142,6 +142,7 @@ priv fn use_profile(mut e: Engine, id: str, move profile: Profile, writable: boo
     e.store = e.profiles.store(id)
     e.decoded_images = []
     e.failed_images = []
+    e.animations = []
     e.background_is_current = false
     e.location = Location { page: profile.first_page(), open: [] }
     e.profile.load(move profile, writable)

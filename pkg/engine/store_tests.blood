@@ -307,3 +307,136 @@ test "profile store image copies and newer schema backup" {
         assert bak.reason == .NewerSchema { found: 99u32 }
     }
 }
+
+/// The names of the files in the image directory of `st`, in order.
+priv fn image_files(st: ProfileStore) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(st.image_dir())? { names.push(entry.name.clone()) }
+    names.sort()
+    names
+}
+
+/// Write a GIF file in `dir` with one frame for each entry of `delays_ms`, and return its path.
+priv fn gif_file_in(dir: str, name: str, delays_ms: [u64]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.write(path, oc.core.sample_gif(8u16, delays_ms))?
+    path
+}
+
+test "an animated file gives an image copy and its animated file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-anim-")?
+        defer drop_tempdir(move td)
+        let st = ProfileStore.new(std.path.join(td.path(), "p"))
+
+        // 3 frames of 100 ms. The red value of the first frame is 10.
+        let source = gif_file_in(td.path(), "three.gif", [100u64, 100u64, 100u64])?
+        let gif = std.sys.Fs.read(source)?
+        let copy = st.import_image(source)?
+        let name = copy["images/".len()..copy.len()].clone()
+        let animation = name.replace(".png", ".anim")
+        assert image_files(st)? == [animation.clone(), name.clone()]
+        // The second file is the data of the animated file, with no change.
+        assert std.sys.Fs.read(std.path.join(st.image_dir(), animation))? == gif
+
+        // The image copy is the first frame.
+        assert oc.core.get_rgb(st.load_image(copy)?, 0u32, 0u32)[0] == 10u8
+
+        let .Some(frames) = st.load_animation(copy, 24u64, 256u32)? else { fail Error.Invalid { message: "expected an animation" } }
+        assert frames.frames.len() == 3u64
+        assert frames.delay_ms == 100u16
+        assert oc.core.get_rgb(frames.frames[2], 0u32, 0u32)[0] == 30u8
+
+        // The function keeps the frames in a third file. The next call reads that file and not
+        // the animated file, and gives the same frames.
+        let film = name.replace(".png", ".24x256.film")
+        assert image_files(st)? == [film.clone(), animation.clone(), name.clone()]
+        std.sys.write_text(std.path.join(st.image_dir(), animation), "not an image")?
+        let .Some(again) = st.load_animation(copy, 24u64, 256u32)? else { fail Error.Invalid { message: "expected the kept frames" } }
+        assert again.frames.len() == 3u64
+        assert again.delay_ms == 100u16
+        for i in 0u64..3u64 {
+            assert again.frames[i].w == frames.frames[i].w
+            assert again.frames[i].pixels == frames.frames[i].pixels
+        }
+
+        // Kept frames that are not complete are not used: the function reads the animated
+        // file, which is not an image now.
+        let kept = std.sys.Fs.read(std.path.join(st.image_dir(), film))?
+        std.sys.Fs.write(std.path.join(st.image_dir(), film), kept[0u64..(kept.len() - 1u64)].to_vec())?
+        assert st.load_animation(copy, 24u64, 256u32)?.is_none()
+        std.sys.Fs.remove(std.path.join(st.image_dir(), film))?
+        std.sys.Fs.remove(std.path.join(st.image_dir(), animation))?
+
+        // The same file again gives the same copy, and its animated file again.
+        assert st.import_image(source)? == copy
+        assert image_files(st)? == [animation.clone(), name.clone()]
+
+        // A file with the same first frame and different data gives a different copy.
+        let longer = gif_file_in(td.path(), "four.gif", [100u64, 100u64, 100u64, 100u64])?
+        assert st.import_image(longer)? != copy
+        assert image_files(st)?.len() == 4u64
+    }
+}
+
+test "the animated file goes with its image copy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-anim-copy-")?
+        defer drop_tempdir(move td)
+        let st = ProfileStore.new(std.path.join(td.path(), "p"))
+        let source = gif_file_in(td.path(), "three.gif", [100u64, 100u64, 100u64])?
+        let gif = std.sys.Fs.read(source)?
+        let copy = st.import_image(source)?
+        let name = copy["images/".len()..copy.len()].clone()
+        let animation = name.replace(".png", ".anim")
+        assert st.load_animation(copy, 24u64, 256u32)?.is_some()
+        let film = name.replace(".png", ".24x256.film")
+
+        let p = Profile.for_model("n4-pro", "Animated", [])
+        let content = SurfaceContent.empty()
+        content.base.image = .Some(copy.clone())
+        assert p.pages[0].set_content(oc.core.SurfaceId.new(.KeyFace, 1u8), content)
+
+        // The image copy of a different profile directory keeps its animated file: a paste of
+        // a key in a different profile uses this.
+        let pasted = ProfileStore.new(std.path.join(td.path(), "pasted"))
+        assert pasted.import_image(std.path.join(st.dir, copy))? == copy
+        assert image_files(pasted)? == [animation.clone(), name.clone()]
+        assert std.sys.Fs.read(std.path.join(pasted.image_dir(), animation))? == gif
+
+        // A copy of the profile has the animated file too.
+        let twin = ProfileStore.new(std.path.join(td.path(), "twin"))
+        twin.copy_images_from(st, p)?
+        assert image_files(twin)? == [animation.clone(), name.clone()]
+        let .Some(frames) = twin.load_animation(copy, 24u64, 256u32)? else { fail Error.Invalid { message: "expected an animation" } }
+        assert frames.frames.len() == 3u64
+
+        // An image copy that the profile uses keeps its files.
+        st.remove_unused_images(p, [])?
+        assert image_files(st)? == [film.clone(), animation.clone(), name.clone()]
+        // An image copy that nothing uses goes away with its animated file and its kept
+        // frames. A file with a different name stays.
+        std.sys.write_text(std.path.join(st.image_dir(), "notes.txt"), "a file of the user")?
+        st.remove_unused_images(Profile.for_model("n4-pro", "E", []), [])?
+        assert image_files(st)? == ["notes.txt"]
+    }
+}
+
+test "a still image has no animation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-still-")?
+        defer drop_tempdir(move td)
+        let st = ProfileStore.new(std.path.join(td.path(), "p"))
+        let png = std.path.join(td.path(), "still.png")
+        std.sys.Fs.write(png, solid_png(4u32, 4u32, [1u8, 2u8, 3u8])?)?
+        let copy = st.import_image(png)?
+        assert image_files(st)?.len() == 1u64
+        assert st.load_animation(copy, 24u64, 256u32)?.is_none()
+        // A GIF with one frame is a still image too.
+        let one = st.import_image(gif_file_in(td.path(), "one.gif", [100u64])?)?
+        assert image_files(st)?.len() == 2u64
+        assert st.load_animation(one, 24u64, 256u32)?.is_none()
+        // A path that is not the path of an image copy is an error.
+        assert (try { st.load_animation("../secret.png", 24u64, 256u32)? }) is .Err(.Invalid { .. })
+    }
+}

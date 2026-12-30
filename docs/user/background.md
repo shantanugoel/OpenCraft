@@ -218,7 +218,7 @@ click Go > Go to Folder, and type the path.
 | File or folder | Contents |
 |---|---|
 | `profiles/` | The profiles folder |
-| `profiles/<name>/` | One profile: the file `profile.toml` and the folder `images` with the images of the profile |
+| `profiles/<name>/` | One profile: the file `profile.toml` and the folder `images` with the images of the profile. An animated image has two more files there, with the endings `.anim` and `.film`. |
 | `profiles/state.toml` | The active profile, and the model of the last device that connected |
 | `profiles/device-settings.toml` | The device settings |
 | `profiles/removed/` | The profiles that you removed |

@@ -26,6 +26,7 @@ measurement. The other documents link to these facts and do not repeat them.
 |---|---|
 | [n4-pro-hardware.md](n4-pro-hardware.md) | The VSD N4 Pro: identity, layout, surfaces, controls |
 | [streamdock-protocol.md](streamdock-protocol.md) | The StreamDock USB protocol, version 3 |
+| [macrodeck.md](macrodeck.md) | The macrodeck, a pad on a stream of bytes: identity, layout, surfaces, controls, the frame, and the animation command |
 | [prior-art.md](prior-art.md) | Other software for this device family |
 | [ui-research.md](ui-research.md) | The layouts of other controller software, the Apple Human Interface Guidelines, and the icon set of the GUI toolkit |
 | [gpui.md](gpui.md) | The GPUI toolkit of the Rust version |

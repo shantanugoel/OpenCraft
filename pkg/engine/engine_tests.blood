@@ -29,6 +29,7 @@ priv fn make_test_found() -> oc.core.Found {
         usage_page: 0xFFA0u16,
         interface: 0,
         path: "fake-n4-pro",
+        stream_model: .None,
     }
 }
 
@@ -674,4 +675,172 @@ test "the label of one state does not show in the other state of a key" {
     // A handler that describes the other state gives all its parts.
     on.other_state = .Some(.Off)
     assert other_feedback(on).label.is_none()
+}
+
+// --- The model of the connected device -----------------------------------------
+
+priv fn drop_stream_mu(move m: std.sync.Mutex<oc.core.FakeStreamState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+/// The devices on streams: the first model on a stream of the descriptor table, at a serial port.
+priv fn make_stream_devices() -> oc.core.StreamDevices {
+    let out = oc.core.StreamDevices.new()
+    for d in oc.core.descriptors() {
+        if d.stream.is_some() {
+            out.add(d, "serial")
+            break
+        }
+    }
+    out
+}
+
+/// The slots of the image headers (`BAT`) in the frames `frames`, in their sequence.
+priv fn image_slots(frames: [(u8, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in frames {
+        if f.0 == oc.core.FRAME_REPORT && f.1.len() > 12u64 && f.1[0u64..8u64] == b"CRT\x00\x00BAT" {
+            out.push(f.1[12])
+        }
+    }
+    out
+}
+
+/// The number of profiles of the model `model` on the disk. A directory that cannot be read has 0.
+priv fn profile_count(pd: ProfilesDir, model: str) -> u64 needs { std.sys.Fs } {
+    match try { pd.list(model)? } {
+        .Ok(list) => list.len(),
+        .Err(_) => 0u64,
+    }
+}
+
+/// The name of the layout in the newest `Layout` event of `events`.
+priv fn layout_name(events: [Event]) -> Option<str> {
+    let out: Option<str> = .None
+    for ev in events {
+        if ev is .Layout(l) { out = .Some(l.name.clone()) }
+    }
+    out
+}
+
+test "engine takes the model of a device on a stream that connects and starts with it again" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("oc-eng-model-")?
+        defer drop_tempdir_e(move td)
+        let hid_state = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_mu(move hid_state)
+        let clk_state = std.sync.Mutex.new(oc.core.FakeClockState.new())
+        defer drop_clk_mu(move clk_state)
+        let s0 = oc.core.FakeStreamState.new()
+        s0.answers = .Some(b"macrodeck 1".to_vec())
+        let st = std.sync.Mutex.new(move s0)
+        defer drop_stream_mu(move st)
+        let pads = oc.core.StreamBox.new(make_stream_devices())
+        defer pads.release()
+
+        provide {
+            oc.core.HidTransport.Fake(hid_state),
+            oc.core.HidTransport.WithStreams(pads),
+            oc.core.ByteStream.Fake(st),
+            oc.core.SleepClock.Fake(clk_state),
+            TextRenderer.Bitmap,
+        } {
+            // With no state file, the start model is the first descriptor of the table.
+            assert start_descriptor(ProfilesDir.new(td.path())).model == "n4-pro"
+            let (port, req_ch) = make_test_handler_port("custom.act", false)
+            defer std.sync.Channel.release(move req_ch)
+            let eng = make_engine_at(td.path(), [move port])
+            assert layout_name(eng.drain_events()) == .Some("VSD StreamDock N4 Pro")
+            assert eng.active_profile().model == "n4-pro"
+
+            // A binding on key 10, which the pad does not have.
+            let key10 = oc.core.ControlId.new(.Key, 10u8)
+            let b10 = eng.active_location().binding_id(key10, .Press)
+            assert eng.command(.SetBinding { binding: b10, action: .Some(Action { kind: "custom.act", settings: [] }) })
+            assert req_ch.try_recv() is .Ok(.Appear { .. })
+            let _ = eng.drain_events()
+
+            // The pad connects: the layout, the profiles, and the device settings are those
+            // of its model.
+            eng.poll(10u64)
+            let evs = eng.drain_events()
+            assert layout_name(evs) == .Some("Macrodeck")
+            let surfaces: u64 = 0u64
+            let connected = false
+            let firmware: Option<str> = .None
+            let lowest: u8 = 0u8
+            let active = ""
+            for ev in evs {
+                if ev is .Layout(l) {
+                    surfaces = l.surfaces.len()
+                    lowest = l.settings.lowest_brightness
+                }
+                if ev is .Connected { connected = true }
+                if ev is .Firmware(fw) { firmware = fw.clone() }
+                if ev is .Profiles { active: a, .. } { active = a.clone() }
+            }
+            assert surfaces == 6u64
+            assert lowest == 5u8
+            assert connected
+            assert firmware == .Some("macrodeck 1")
+            assert !active.is_empty()
+            assert eng.active_profile().model == "macrodeck"
+            // The action of the old model is not shown now.
+            assert req_ch.try_recv() is .Ok(.Disappear { binding }) && binding == b10
+
+            // The full draw sends the 6 key faces of the pad as frames, and no other image. No
+            // report goes to a HID interface.
+            let frames = st.with { s => s.written_frames() }
+            let slots = image_slots(frames)
+            slots.sort()
+            assert slots == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+            assert hid_state.with { s => s.writes.is_empty() && s.open_count == 0u64 }
+
+            // The input codes are those of the pad: code 0x12 is a turn of knob 2.
+            st.with { s => s.push_frame(oc.core.FRAME_INPUT, make_press_report(0x12u8, 0x00u8)) }
+            eng.poll(5u64)
+            let saw_knob = false
+            for ev in eng.drain_events() {
+                if ev is .Input(ie) && ie.control == oc.core.ControlId.new(.Knob, 2u8) && ie.gesture == .TurnLeft {
+                    saw_knob = true
+                }
+            }
+            assert saw_knob
+
+            // The profile of the old model is on the disk, and the state file has the model.
+            let pd = ProfilesDir.new(td.path())
+            assert profile_count(pd, "n4-pro") == 1u64
+            assert pd.last_model() == .Some("macrodeck")
+            assert start_descriptor(pd).model == "macrodeck"
+
+            // A change on the pad goes to a profile of the pad.
+            let key4 = oc.core.ControlId.new(.Key, 4u8)
+            let b4 = eng.active_location().binding_id(key4, .Press)
+            assert eng.command(.SetBinding { binding: b4, action: .Some(Action { kind: "custom.act", settings: [] }) })
+            assert req_ch.try_recv() is .Ok(.Appear { .. })
+            let _ = eng.finish()
+            assert profile_count(pd, "macrodeck") == 1u64
+            assert profile_count(pd, "n4-pro") == 1u64
+            assert st.with { s => s.close_count } == 1u64
+        }
+
+        // The next start has the layout and the profile of the pad before a device connects.
+        let none = std.sync.Mutex.new(oc.core.FakeHidState.new())
+        defer drop_hid_mu(move none)
+        provide { oc.core.HidTransport.Fake(none), oc.core.SleepClock.Fake(clk_state), TextRenderer.Bitmap } {
+            let pd = ProfilesDir.new(td.path())
+            let desc = start_descriptor(pd)
+            let eng = Engine.new(oc.core.Link.new(), move pd, desc, make_test_icons(), [])
+            assert layout_name(eng.drain_events()) == .Some("Macrodeck")
+            assert eng.active_profile().model == "macrodeck"
+
+            // A device of the other model connects: the engine changes back.
+            none.with { s => s.devices = [make_test_found()] }
+            eng.poll(10u64)
+            assert layout_name(eng.drain_events()) == .Some("VSD StreamDock N4 Pro")
+            assert eng.active_profile().model == "n4-pro"
+            let _ = eng.finish()
+            assert ProfilesDir.new(td.path()).last_model() == .Some("n4-pro")
+        }
+    }
 }

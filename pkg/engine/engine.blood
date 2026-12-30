@@ -226,6 +226,40 @@ priv struct DecodedImageEntry {
     img: image.Image,
 }
 
+/// The decoded animation of an image copy, for a model that keeps frames. The path of the
+/// image copy, the largest number of frames, and the largest side of a frame find it again.
+/// `animation` `.None`: the image copy is a still image, or the engine cannot read its
+/// animated file.
+priv struct AnimationEntry {
+    path: str,
+    max_frames: u64,
+    max_side: u32,
+    animation: Option<oc.core.Animation>,
+}
+
+/// The engine keeps the decoded animations of this number of image copies.
+priv const ANIMATION_CACHE_LIMIT: u64 = 32u64
+
+/// The film of a surface on a model that keeps frames (`animation` of the descriptor): the
+/// image of the surface for each frame of its animated picture. The device shows the film,
+/// and the shell shows the image of the surface.
+priv struct FilmEntry {
+    id: oc.core.SurfaceId,
+    frames: Vec<image.Image>,
+    delay_ms: u16,
+    /// True: the device cannot take this film, and the user has the message. The device gets
+    /// the image of the surface, and the engine does not give the message again.
+    refused: bool,
+}
+
+/// What the device gets for a surface.
+priv enum SurfaceWrite {
+    /// The image of the surface, encoded for the surface.
+    Image(Vec<u8>),
+    /// The frames of the film of the surface, each one encoded for the surface.
+    Animation { frames: Vec<Vec<u8>>, delay_ms: u16 },
+}
+
 priv struct StepEntry {
     binding: BindingId,
     step: u64,
@@ -255,12 +289,14 @@ pub linear struct Engine {
     decoded_images: Vec<DecodedImageEntry>,
     /// The images that the engine cannot use. The user gets one message for each.
     failed_images: Vec<str>,
+    films: Vec<FilmEntry>,
+    animations: Vec<AnimationEntry>,
     background: Option<image.Image>,
     background_spec: Option<Background>,
     /// False if the engine must make the background again, also when it is the same.
     background_is_current: bool,
     needs_draw: bool,
-    /// The number of images of the last draw.
+    /// The number of surfaces of the last draw, and 1 for a background.
     last_written: u64,
     traces_switches: bool,
     link_problem: Option<str>,
@@ -781,8 +817,89 @@ priv fn refresh_background(mut e: Engine) -> bool needs { std.sys.Fs } {
     !is_same
 }
 
-/// Make the image of a surface. Return true if it is a different image. `sends_always` is for a
-/// change that the content and the feedback of the surface do not show.
+/// Read the animation of the image copy at `rel_path` into the animations of the engine, if
+/// it is not there, and return its index. An animated file that the engine cannot read gives
+/// one message, and then the image copy is a still image.
+priv fn ensure_animation(mut e: Engine, surface: oc.core.SurfaceId, rel_path: str, max_frames: u64, max_side: u32) -> u64 needs { std.sys.Fs } {
+    for i in 0u64..e.animations.len() {
+        if e.animations[i].path == rel_path && e.animations[i].max_frames == max_frames && e.animations[i].max_side == max_side {
+            return i
+        }
+    }
+    if e.animations.len() >= ANIMATION_CACHE_LIMIT { e.animations = [] }
+    let animation: Option<oc.core.Animation> = match try { e.store.load_animation(rel_path, max_frames, max_side)? } {
+        .Ok(found) => move found,
+        .Err(err) => {
+            notice(mut e, "OpenCraft could not show the animation of ${surface.label()}: ${err.describe()}")
+            .None
+        },
+    }
+    e.animations.push(AnimationEntry { path: rel_path.clone(), max_frames, max_side, animation: move animation })
+    e.animations.len() - 1u64
+}
+
+/// Remove the film at `index` of the films. Return true if there was one.
+priv fn drop_film(mut e: Engine, index: Option<u64>) -> bool {
+    match index {
+        .Some(i) => vec_drop(mut e.films, i),
+        .None => false,
+    }
+}
+
+/// Make the film of a surface (see `FilmEntry`) and keep it. Return true if the surface has a
+/// different film now, or if it had a film and has none now. Then the device must get the
+/// surface again.
+priv fn refresh_film(
+    mut e: Engine,
+    surf: oc.core.Surface,
+    content: SurfaceContent,
+    feedback: Option<Feedback>,
+    backdrop: Option<view image.Image>,
+) -> bool needs { std.sys.Fs, TextRenderer } {
+    let old: Option<u64> = for i in 0u64..e.films.len() {
+        if e.films[i].id == surf.id { break .Some(i) }
+    } else {
+        .None
+    }
+    // A model that keeps no frames has no film: it shows the image of the surface.
+    let .Some(support) = e.descriptor.animation else { return drop_film(mut e, old) }
+    let size = Size { width: surf.width.to_u32(), height: surf.height.to_u32() }
+    let is_on = match feedback {
+        .Some(fb) => fb.state == .Some(.On),
+        .None => false,
+    }
+    let frames: Vec<image.Image> = []
+    let delay_ms: u16 = 0u16
+    // The picture is that of the face that shows.
+    let picture: Option<str> = content.face(is_on).image.clone()
+    if picture is .Some(rel_path) {
+        let at = ensure_animation(mut e, surf.id, rel_path, support.max_frames.to_u64(), 2u32 * std.num.max(size.width, size.height))
+        if e.animations[at].animation is .Some(animation) {
+            let style = e.profile.value.default_label_style.clone()
+            for frame in animation.frames {
+                frames.push(surface_image_with_on(size, content, style, .Some(frame), .Some(frame), e.icons, feedback.clone(), backdrop))
+            }
+            delay_ms = animation.delay_ms
+        }
+    }
+    if frames.len() < 2u64 { return drop_film(mut e, old) }
+    let .Some(i) = old else {
+        e.films.push(FilmEntry { id: surf.id, frames: move frames, delay_ms, refused: false })
+        return true
+    }
+    let is_same = e.films[i].delay_ms == delay_ms && e.films[i].frames.len() == frames.len() && for k in 0u64..frames.len() {
+        if !same_image(e.films[i].frames[k], frames[k]) { break false }
+    } else {
+        true
+    }
+    if is_same { return false }
+    e.films[i] = FilmEntry { id: surf.id, frames: move frames, delay_ms, refused: false }
+    true
+}
+
+/// Make the image of a surface, and its film on a model that keeps frames. Return true if the
+/// device must get the surface again: it has a different image or a different film.
+/// `sends_always` is for a change that the content and the feedback of the surface do not show.
 priv fn render_surface(mut e: Engine, surf: oc.core.Surface, sends_always: bool) -> bool needs { std.sys.Fs, TextRenderer } {
     let content = e.location.content(e.profile.value, surf.id)
     let on_path: Option<str> = match content.on_face { .Some(face) => face.image.clone(), .None => .None }
@@ -800,6 +917,7 @@ priv fn render_surface(mut e: Engine, surf: oc.core.Surface, sends_always: bool)
     let feedback = newest_feedback_for(e, surf.id)
     let style = e.profile.value.default_label_style.clone()
     let img = surface_image_with_on(size, content, style, view_of_image(base_copy), view_of_image(on_copy), e.icons, feedback.clone(), view_of_image(backdrop))
+    let has_new_film = refresh_film(mut e, surf, content, feedback.clone(), view_of_image(backdrop))
 
     // A surface with an On face has the two states also before the first feedback.
     let state: Option<FeedbackState> = if content.on_face.is_some() { .Some(.Off) } else { .None }
@@ -841,7 +959,7 @@ priv fn render_surface(mut e: Engine, surf: oc.core.Surface, sends_always: bool)
             states: move states,
         }))
     }
-    is_new_image
+    is_new_image || has_new_film
 }
 
 priv fn redraw_surfaces(mut e: Engine, ids: [oc.core.SurfaceId], sends_always: bool) needs {
@@ -867,7 +985,9 @@ priv fn redraw_all(mut e: Engine) needs { std.sys.Fs, oc.core.HidTransport, oc.c
 /// Tell the window about the model, and make all its images.
 priv fn show_model(mut e: Engine) needs { std.sys.Fs, TextRenderer } {
     send_model_events(mut e)
+    // The images and the films are for the surfaces of the model before.
     e.images = []
+    e.films = []
     e.background_is_current = false
     let _changed = refresh_background(mut e)
     for surface in e.descriptor.slot_surfaces() {
@@ -940,13 +1060,78 @@ priv fn encode_background(mut e: Engine) -> Option<BackgroundWrite> {
     }
 }
 
-priv fn write_images(device: oc.core.Device, background: Option<BackgroundWrite>, images: [(u8, Vec<u8>)]) needs { oc.core.HidTransport } fails { oc.core.DeviceError } {
+/// The film of a surface in the form that the device needs. `.None`: the surface has no film,
+/// or the device cannot take the film. Then the device gets the image of the surface.
+priv fn encode_film(mut e: Engine, id: oc.core.SurfaceId) -> Option<(u8, SurfaceWrite)> {
+    let .Some(support) = e.descriptor.animation else { return .None }
+    let .Some(surface) = e.descriptor.surface(id) else { return .None }
+    let .Some(slot) = surface.slot else { return .None }
+    let found: Option<u64> = for i in 0u64..e.films.len() {
+        if e.films[i].id == id { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(at) = found else { return .None }
+    if e.films[at].refused { return .None }
+    let quality = oc.core.jpeg_quality_for(surface)
+    let frames: Vec<Vec<u8>> = []
+    // Each frame has 4 bytes for its length in the transfer.
+    let bytes: u64 = 0u64
+    let failed: Option<str> = for k in 0u64..e.films[at].frames.len() {
+        match try { oc.core.encode_for(surface, e.films[at].frames[k], quality)? } {
+            .Ok(data) => {
+                bytes += data.len() + 4u64
+                frames.push(data)
+            },
+            .Err(err) => break .Some("OpenCraft could not make the animation of ${id.label()}: ${err.describe()}"),
+        }
+    } else {
+        .None
+    }
+    if failed.is_none() && bytes > support.max_bytes.to_u64() {
+        failed = .Some("The animation of ${id.label()} is too large for the device. The device shows the first frame.")
+    }
+    if failed is .Some(text) {
+        e.films[at].refused = true
+        notice(mut e, text.clone())
+        return .None
+    }
+    .Some((slot, .Animation { frames: move frames, delay_ms: e.films[at].delay_ms }))
+}
+
+/// What the device gets for the surfaces `ids`, in the sequence in which it gets it, and the
+/// number of surfaces.
+///
+/// A film is a large transfer: the last surface of a page with films would stay empty until
+/// each film before it is on the device. Thus the images go first, also the image of each
+/// surface with a film, and the films follow. One film alone goes with no image before it.
+priv fn encode_surfaces(mut e: Engine, ids: [oc.core.SurfaceId]) -> (Vec<(u8, SurfaceWrite)>, u64) {
+    let writes: Vec<(u8, SurfaceWrite)> = []
+    let films: Vec<(u8, SurfaceWrite)> = []
+    let surfaces: u64 = 0u64
+    for id in ids {
+        let before = writes.len() + films.len()
+        if encode_surface(mut e, id) is .Some(item) { writes.push((item.0, .Image(item.1.clone()))) }
+        if encode_film(mut e, id) is .Some(item) { films.push(move item) }
+        if writes.len() + films.len() > before { surfaces += 1u64 }
+    }
+    if surfaces == 1u64 && films.len() == 1u64 { return (move films, surfaces) }
+    writes.append_move(move films)
+    (move writes, surfaces)
+}
+
+priv fn write_images(device: oc.core.Device, background: Option<BackgroundWrite>, writes: [(u8, SurfaceWrite)]) needs { oc.core.HidTransport } fails { oc.core.DeviceError } {
     match background {
         .Some(.Image(data)) => device.send_background(data)?,
         .Some(.Clear) => device.clear_background()?,
         .None => {},
     }
-    for item in images { device.send_image(item.0, item.1)? }
+    for item in writes {
+        match item.1 {
+            .Image(data) => device.send_image(item.0, data)?,
+            .Animation { frames, delay_ms } => device.send_animation(item.0, frames, delay_ms)?,
+        }
+    }
     device.commit()?
 }
 
@@ -955,13 +1140,10 @@ priv fn draw(mut e: Engine, has_new_background: bool, ids: [oc.core.SurfaceId]) 
     e.last_written = 0u64
     if e.power.state != .Awake || !e.link.is_connected() || e.needs_draw { return }
     let background: Option<BackgroundWrite> = if has_new_background { encode_background(mut e) } else { .None }
-    let encoded: Vec<(u8, Vec<u8>)> = []
-    for id in ids {
-        if encode_surface(mut e, id) is .Some(item) { encoded.push(item.clone()) }
-    }
+    let (encoded, surfaces) = encode_surfaces(mut e, ids)
     if background.is_none() && encoded.is_empty() { return }
     let sent = try { write_images(e.link.device_view()?, background, encoded)? }
-    if sent is .Ok(()) { e.last_written = encoded.len() + if background.is_some() { 1u64 } else { 0u64 } }
+    if sent is .Ok(()) { e.last_written = surfaces + if background.is_some() { 1u64 } else { 0u64 } }
     if end_device_use(mut e, move sent) { e.needs_draw = true }
 }
 
@@ -976,10 +1158,9 @@ priv fn draw_all(mut e: Engine) needs { oc.core.HidTransport, oc.core.SleepClock
         return
     }
     e.power.ready_after_ns = .None
-    let encoded: Vec<(u8, Vec<u8>)> = []
-    for surface in e.descriptor.slot_surfaces() {
-        if encode_surface(mut e, surface.id) is .Some(item) { encoded.push(item.clone()) }
-    }
+    let ids: Vec<oc.core.SurfaceId> = []
+    for surface in e.descriptor.slot_surfaces() { ids.push(surface.id) }
+    let (encoded, surfaces) = encode_surfaces(mut e, ids)
     // The device possibly keeps a background of an earlier run, thus a page with no background
     // removes it.
     let background = encode_background(mut e)
@@ -992,7 +1173,7 @@ priv fn draw_all(mut e: Engine) needs { oc.core.HidTransport, oc.core.SleepClock
         write_images(device, background, encoded)?
     }
     if sent is .Ok(()) {
-        emit_event(mut e, .Log("full draw done: ${encoded.len()} surfaces"))
+        emit_event(mut e, .Log("full draw done: ${surfaces} surfaces"))
         e.link_problem = .None
     }
     e.needs_draw = end_device_use(mut e, move sent)
@@ -1142,6 +1323,8 @@ pub fn Engine.new(
         images: [],
         decoded_images: [],
         failed_images: [],
+        films: [],
+        animations: [],
         background: .None,
         background_spec: .None,
         background_is_current: false,

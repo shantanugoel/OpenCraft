@@ -1,0 +1,876 @@
+namespace oc.core
+
+// Reports in frames on a stream of bytes.
+//
+// A device that is not a HID device has no reports of its own. It has a stream of bytes: a
+// serial port, or a TCP port for a simulator. `FramedStream` puts each report in one frame, so
+// the code above `HidTransport` sends the same reports as to a HID device.
+//
+// One frame is:
+//
+//     COBS( type, body..., CRC high, CRC low )  then one 0x00 byte
+//
+// COBS removes each 0x00 from the frame. Thus 0x00 is always the end of a frame, and each side
+// finds the next frame after an error. The CRC is CRC-16/CCITT-FALSE (polynomial 0x1021, start
+// value 0xFFFF) of the type and the body.
+//
+// | Type | Direction       | Body                                                              |
+// |------|-----------------|-------------------------------------------------------------------|
+// | 0x01 | to the device   | One output report, with no report ID and no zero bytes at its end |
+// | 0x02 | to the device   | Empty. The device answers with its version                        |
+// | 0x81 | from the device | One input report, with no zero bytes at its end                   |
+// | 0x82 | from the device | The version text                                                  |
+// | 0x8F | from the device | A note for a log, as text                                         |
+//
+// A frame from the device with a type that is not in the table is dropped. Thus a device can
+// send a type that this code does not know.
+//
+// The device must not get more than it can hold. A serial port over USB has no flow control
+// that the device can use, and a device drops the bytes that do not fit in its buffer. Thus the
+// transport sends one send window of bytes at most, then asks for the version text (0x02) and
+// waits for the answer (0x82) before it sends more. The device answers that request when it has
+// read all the bytes before it, also in the middle of an image.
+//
+// The send window is `SEND_WINDOW` bytes. A device that can hold more gives its send window at
+// the end of its version text, as ` w=` and a decimal number: `macrodeck 1 w=32768`. That part
+// is not the version. See `version_parts`.
+
+/// Frame type: one output report.
+pub const FRAME_REPORT: u8 = 0x01u8
+/// Frame type: the request for the version text.
+pub const FRAME_ASK_VERSION: u8 = 0x02u8
+/// Frame type: one input report.
+pub const FRAME_INPUT: u8 = 0x81u8
+/// Frame type: the version text.
+pub const FRAME_VERSION: u8 = 0x82u8
+/// Frame type: a note of the device for a log.
+pub const FRAME_NOTE: u8 = 0x8Fu8
+
+/// The size of each input report from a stream, as the input reports of a HID device have.
+pub const INPUT_REPORT_SIZE: u64 = 512u64
+
+/// The most bytes that are on the way to the device with no answer from it, for a device that
+/// does not give its send window.
+pub const SEND_WINDOW: u64 = 4096u64
+
+/// The smallest and the largest send window that a device can give. A device with a value that
+/// is not in these limits gets `SEND_WINDOW`.
+pub const LOWEST_WINDOW: u64 = 256u64
+pub const HIGHEST_WINDOW: u64 = 1048576u64
+
+/// The longest wait for the version text.
+pub const VERSION_WAIT_MS: u64 = 500u64
+
+/// The longest wait for the answer that opens the next send window. A device can be busy with
+/// an image for more than one second.
+pub const ANSWER_LIMIT_MS: u64 = 5000u64
+
+/// More bytes than this with no end of a frame are not a frame.
+priv const LONGEST_FRAME: u64 = 4096u64
+
+/// The number of bytes that one read asks for.
+priv const READ_SIZE: u64 = 1024u64
+
+/// The notes of the device that are kept for the log.
+priv const NOTE_LIMIT: u64 = 16u64
+
+/// CRC-16/CCITT-FALSE of `data`.
+pub fn crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0xFFFFu16
+    for byte in data {
+        crc = crc ^ (byte.to_u16() << 8u16)
+        for _ in 0u64..8u64 {
+            crc = if (crc & 0x8000u16) != 0u16 {
+                ((crc & 0x7FFFu16) << 1u16) ^ 0x1021u16
+            } else {
+                crc << 1u16
+            }
+        }
+    }
+    crc
+}
+
+/// `data` with no 0x00 in it (consistent overhead byte stuffing).
+pub fn cobs_encode(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 254u64 + 2u64)
+    let code_at: u64 = 0u64
+    let code: u8 = 1u8
+    out.push(0u8)
+    for byte in data {
+        if byte == 0u8 {
+            out[code_at] = code
+            code_at = out.len()
+            out.push(0u8)
+            code = 1u8
+        } else {
+            out.push(byte)
+            code += 1u8
+            if code == 0xFFu8 {
+                out[code_at] = code
+                code_at = out.len()
+                out.push(0u8)
+                code = 1u8
+            }
+        }
+    }
+    out[code_at] = code
+    out
+}
+
+/// The data that `cobs_encode` made `coded` from. `.None`: `coded` is not valid.
+pub fn cobs_decode(coded: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(coded.len())
+    let i: u64 = 0u64
+    while i < coded.len() {
+        let code = coded[i].to_u64()
+        i += 1u64
+        if code == 0u64 || i + code - 1u64 > coded.len() {
+            return .None
+        }
+        out.push_bytes(coded[i..i + code - 1u64])
+        i += code - 1u64
+        if code != 0xFFu64 && i < coded.len() {
+            out.push(0u8)
+        }
+    }
+    .Some(move out)
+}
+
+/// One frame of the type `kind` with `body`, with the 0x00 at its end.
+pub fn encode_frame(kind: u8, body: [u8]) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(body.len() + 3u64)
+    raw.push(kind)
+    raw.push_bytes(body)
+    let crc = crc16(raw)
+    raw.push_u16_be(crc)
+    let frame = cobs_encode(raw)
+    frame.push(0u8)
+    frame
+}
+
+/// The type and the body of the frame `coded`, which has no 0x00 at its end. `.None`: the
+/// frame is not valid.
+pub fn decode_frame(coded: [u8]) -> Option<(u8, Vec<u8>)> {
+    let .Some(raw) = cobs_decode(coded) else { return .None }
+    if raw.len() < 3u64 {
+        return .None
+    }
+    let end = raw.len() - 2u64
+    let crc = (raw[end].to_u16() << 8u16) | raw[end + 1u64].to_u16()
+    if crc16(raw[0u64..end]) != crc {
+        return .None
+    }
+    .Some((raw[0], raw[1u64..end].to_vec()))
+}
+
+// --- The address of a stream ---------------------------------------------------
+
+/// Where a device on a stream of bytes is. The forms of the text are:
+///
+/// - `127.0.0.1:7421` or `tcp:127.0.0.1:7421`: a TCP address, for a simulator.
+/// - `serial:/dev/cu.usbmodem1`: this serial port.
+/// - `serial`: the first serial port of the model that the computer has.
+@derive(Eq, Show)
+pub enum StreamAddress {
+    Tcp { host: str, port: u16 },
+    Serial { path: str },
+    FirstSerial,
+}
+
+/// Read the text of an address. `.None`: the text has none of the forms.
+pub fn StreamAddress.parse(text: str) -> Option<StreamAddress> {
+    let t = text.trim()
+    if t == "serial" {
+        return .Some(.FirstSerial)
+    }
+    if t.starts_with("serial:") {
+        let path = t[7u64..t.len()].clone()
+        if path.is_empty() { return .None }
+        return .Some(.Serial { path: move path })
+    }
+    let rest: str = if t.starts_with("tcp:") { t[4u64..t.len()].clone() } else { t.clone() }
+    let colon = try { rest.rfind(":")? } catch { std.NotFound => return .None }
+    let host_text = rest[0u64..colon].clone()
+    // An IPv6 address is in brackets: `[::1]:7421`.
+    let host: str = if host_text.starts_with("[") && host_text.ends_with("]") && host_text.len() > 2u64 {
+        host_text[1u64..host_text.len() - 1u64].clone()
+    } else {
+        move host_text
+    }
+    if host.is_empty() { return .None }
+    let port_text = rest[colon + 1u64..rest.len()].clone()
+    let port = try { std.num.parse_u64(port_text)? } catch { std.Malformed { .. } | std.Overflow => 0u64 }
+    if port == 0u64 || port > 65535u64 { return .None }
+    .Some(.Tcp { host: move host, port: port.to_u16() })
+}
+
+/// The text of the address, as `StreamAddress.parse` reads it.
+pub fn StreamAddress.text(a: StreamAddress) -> str {
+    match a {
+        .Tcp { host, port } => "tcp:${host}:${port}",
+        .Serial { path } => "serial:${path}",
+        .FirstSerial => "serial",
+    }
+}
+
+/// The value of the environment variable of a model on a stream that stops the search for a
+/// device of the model.
+pub const ADDRESS_OFF: str = "off"
+
+/// The address of the device of a model on a stream, as text for `StreamAddress.parse`.
+/// `value` is the value of the environment variable of the model
+/// (`StreamLink.address_variable`). With no value, the address is
+/// `StreamLink.default_address`. `.None`: OpenCraft does not look for a device of the model.
+/// That is the result for the value `off`, and for a model with no default address when the
+/// variable has no value.
+pub fn StreamLink.address_text(link: StreamLink, value: Option<str>) -> Option<str> {
+    let given: str = match value {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let text: str = if given.is_empty() { link.default_address.trim() } else { given }
+    if text.is_empty() || text.lower() == ADDRESS_OFF {
+        return .None
+    }
+    .Some(text)
+}
+
+// --- The stream of bytes -------------------------------------------------------
+
+/// A stream of bytes in two directions: a serial port, or a TCP connection.
+/// The live layer is in `oc.stream`; tests provide `ByteStream.Fake`.
+pub service ByteStream {
+    /// Open the stream at `address`. `port_text` selects the serial port for
+    /// `StreamAddress.FirstSerial`: the first port that has this text in its name.
+    /// `.None`: nothing is at the address now.
+    fn open(address: StreamAddress, port_text: str) -> Option<u64> fails { DeviceError }
+    /// Read at most `max` bytes, and wait at most `timeout_ms` for the first byte.
+    /// `.None`: the time limit expired with no byte. A stream that the other end closed fails
+    /// with `Disconnected`.
+    fn read_some(stream: u64, max: u64, timeout_ms: u64) -> Option<Vec<u8>> fails { DeviceError }
+    /// Write all of `data`. A stream that does not take the data fails with `Disconnected`.
+    fn write_all(stream: u64, data: [u8]) -> () fails { DeviceError }
+    fn close(stream: u64) -> ()
+}
+
+/// Scripted in-memory state for `ByteStream.Fake`: one stream.
+pub struct FakeStreamState {
+    /// True: a device is at the address.
+    pub present: bool,
+    /// The error of the next `open`.
+    pub open_error: Option<str>,
+    /// The bytes that the device sends.
+    pub incoming: Vec<u8>,
+    pub incoming_head: u64,
+    /// The most bytes that one read gives, so that a frame comes in parts.
+    pub read_part: u64,
+    /// The bytes that the transport wrote.
+    pub written: Vec<u8>,
+    /// True: the other end closed the stream.
+    pub closed: bool,
+    /// With `.Some(text)`, the device answers each request for the version with `text`.
+    pub answers: Option<Vec<u8>>,
+    pub open_count: u64,
+    pub close_count: u64,
+    pub last_address: Option<StreamAddress>,
+    pub last_port_text: str,
+}
+
+pub fn FakeStreamState.new() -> FakeStreamState {
+    FakeStreamState {
+        present: true,
+        open_error: .None,
+        incoming: [],
+        incoming_head: 0u64,
+        read_part: 7u64,
+        written: [],
+        closed: false,
+        answers: .None,
+        open_count: 0u64,
+        close_count: 0u64,
+        last_address: .None,
+        last_port_text: "",
+    }
+}
+
+/// Put one frame from the device in the stream.
+pub fn FakeStreamState.push_frame(mut s: FakeStreamState, kind: u8, body: [u8]) {
+    s.incoming.push_bytes(encode_frame(kind, body))
+}
+
+/// The type and the body of each frame that the transport wrote.
+pub fn FakeStreamState.written_frames(s: FakeStreamState) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let start: u64 = 0u64
+    for i in 0u64..s.written.len() {
+        if s.written[i] != 0u8 { continue }
+        if i > start {
+            if decode_frame(s.written[start..i]) is .Some(frame) {
+                out.push(move frame)
+            }
+        }
+        start = i + 1u64
+    }
+    out
+}
+
+/// In-memory `ByteStream` layer backed by a `std.sync.Mutex<FakeStreamState>`.
+pub layer ByteStream.Fake(state: view std.sync.Mutex<FakeStreamState>): ByteStream {
+    fn open(address: StreamAddress, port_text: str) -> Option<u64> fails { DeviceError } {
+        state.with { s =>
+            s.last_address = .Some(address.clone())
+            s.last_port_text = port_text.clone()
+            if s.open_error is .Some(msg) {
+                fail DeviceError.Transport { message: msg.clone() }
+            }
+            if !s.present {
+                return .None
+            }
+            s.open_count += 1u64
+            .Some(s.open_count)
+        }
+    }
+    fn read_some(_stream: u64, max: u64, _timeout_ms: u64) -> Option<Vec<u8>> fails { DeviceError } {
+        state.with { s =>
+            if s.incoming_head >= s.incoming.len() {
+                if s.closed {
+                    fail DeviceError.Disconnected
+                }
+                return .None
+            }
+            let left = s.incoming.len() - s.incoming_head
+            let n = std.num.min(std.num.min(max, s.read_part), left)
+            let part = s.incoming[s.incoming_head..s.incoming_head + n].to_vec()
+            s.incoming_head += n
+            .Some(move part)
+        }
+    }
+    fn write_all(_stream: u64, data: [u8]) -> () fails { DeviceError } {
+        state.with { s =>
+            if s.closed {
+                fail DeviceError.Disconnected
+            }
+            s.written.push_bytes(data)
+            if s.answers is .Some(text) {
+                // The device answers each request for the version that is in `data`.
+                let start: u64 = 0u64
+                for i in 0u64..data.len() {
+                    if data[i] != 0u8 { continue }
+                    if decode_frame(data[start..i]) is .Some(frame) {
+                        if frame.0 == FRAME_ASK_VERSION {
+                            let answer = encode_frame(FRAME_VERSION, text)
+                            s.incoming.push_bytes(answer)
+                        }
+                    }
+                    start = i + 1u64
+                }
+            }
+        }
+    }
+    fn close(_stream: u64) -> () {
+        state.with { s => s.close_count += 1u64 }
+    }
+}
+
+// --- Frames on one stream ------------------------------------------------------
+
+/// One open stream, and the frames that arrived on it.
+pub struct FramedStream {
+    pub stream: u64,
+    /// The bytes from the stream that are not a full frame yet.
+    received: Vec<u8>,
+    /// The input reports that arrived during a wait for the version text.
+    inputs: std.VecDeque<Vec<u8>>,
+    /// The last version text.
+    version: Option<Vec<u8>>,
+    /// The notes of the device that no call returned yet.
+    notes: Vec<str>,
+    /// The bytes that went to the device after its last answer.
+    unanswered: u64,
+    /// The requests for the version text that have no answer yet.
+    asks_open: u64,
+    /// The send window of the device: `SEND_WINDOW`, until the device gives a different one in
+    /// its version text.
+    window: u64,
+}
+
+/// Move reports on the open stream `stream`.
+pub fn FramedStream.new(stream: u64) -> FramedStream {
+    FramedStream {
+        stream,
+        received: [],
+        inputs: std.VecDeque.new(),
+        version: .None,
+        notes: [],
+        unanswered: 0u64,
+        asks_open: 0u64,
+        window: SEND_WINDOW,
+    }
+}
+
+/// The length of the version in the version text `text`, and the send window of the device.
+/// A device gives its send window at the end of the text, as ` w=` and a decimal number. With
+/// no such part, all the text is the version and the send window is `SEND_WINDOW`.
+pub fn version_parts(text: [u8]) -> (u64, u64) {
+    let n = text.len()
+    let at = n
+    let value = 0u64
+    let scale = 1u64
+    while at > 0u64 && n - at < 8u64 && text[at - 1u64] >= 0x30u8 && text[at - 1u64] <= 0x39u8 {
+        at -= 1u64
+        value += (text[at] - 0x30u8).to_u64() * scale
+        scale *= 10u64
+    }
+    // The 3 bytes before the number are a space, `w` and `=`.
+    if at == n || at < 3u64 || text[at - 3u64] != 0x20u8 || text[at - 2u64] != 0x77u8 || text[at - 1u64] != 0x3Du8 {
+        return (n, SEND_WINDOW)
+    }
+    if value < LOWEST_WINDOW || value > HIGHEST_WINDOW {
+        return (at - 3u64, SEND_WINDOW)
+    }
+    (at - 3u64, value)
+}
+
+/// Write one coded frame of the type `kind` and count it.
+priv fn FramedStream.put(mut fs: FramedStream, kind: u8, coded: [u8]) needs { ByteStream } fails { DeviceError } {
+    ByteStream.write_all(fs.stream, coded)?
+    fs.unanswered += coded.len()
+    if kind == FRAME_ASK_VERSION {
+        fs.asks_open += 1u64
+    }
+}
+
+/// The first full frame in the bytes that are here, with its type. A frame with a wrong CRC is
+/// dropped.
+priv fn FramedStream.take_frame(mut fs: FramedStream) -> Option<(u8, Vec<u8>)> {
+    while true {
+        let n = fs.received.len()
+        let end = std.bytes.find_byte(fs.received, 0u64, n, 0u8)
+        if end >= n {
+            if n > LONGEST_FRAME {
+                fs.received.clear()
+            }
+            return .None
+        }
+        let frame = decode_frame(fs.received[0u64..end])
+        fs.received.consume(end + 1u64)
+        if move frame is .Some(f) {
+            return .Some(move f)
+        }
+    }
+    .None
+}
+
+/// Keep what a frame from the device carries. A frame of a type that the code does not know is
+/// dropped.
+priv fn FramedStream.keep(mut fs: FramedStream, kind: u8, move body: Vec<u8>) {
+    if kind == FRAME_INPUT {
+        fs.inputs.push_back(move body)
+    } else if kind == FRAME_VERSION {
+        fs.window = version_parts(body).1
+        fs.version = .Some(move body)
+        if fs.asks_open > 0u64 {
+            fs.asks_open -= 1u64
+        }
+    } else if kind == FRAME_NOTE {
+        if fs.notes.len() >= NOTE_LIMIT {
+            fs.notes.drop_front(1u64)
+        }
+        fs.notes.push(std.text.from_utf8_lossy(body))
+    }
+}
+
+/// The next frame. `.None`: no frame came before `deadline_ns`. The function reads the stream
+/// one time at least.
+priv fn FramedStream.next_frame(
+    mut fs: FramedStream,
+    deadline_ns: u64,
+) -> Option<(u8, Vec<u8>)> needs { ByteStream, SleepClock } fails { DeviceError } {
+    let read_once = false
+    while true {
+        if fs.take_frame() is .Some(frame) {
+            return .Some(move frame)
+        }
+        let now = SleepClock.now_ns()
+        let left_ms = if deadline_ns > now { (deadline_ns - now) / 1_000_000u64 } else { 0u64 }
+        if read_once && left_ms == 0u64 {
+            return .None
+        }
+        read_once = true
+        match ByteStream.read_some(fs.stream, READ_SIZE, left_ms)? {
+            .Some(bytes) => fs.received.push_bytes(bytes),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Wait until the device has read all that was sent: ask for the version text and read until
+/// each request has its answer. The other frames that arrive are kept. A device that gives no
+/// answer in `ANSWER_LIMIT_MS` counts as gone.
+priv fn FramedStream.wait_for_the_device(mut fs: FramedStream) needs { ByteStream, SleepClock } fails { DeviceError } {
+    fs.put(FRAME_ASK_VERSION, encode_frame(FRAME_ASK_VERSION, []))?
+    let deadline = SleepClock.now_ns() + ANSWER_LIMIT_MS * 1_000_000u64
+    while fs.asks_open > 0u64 {
+        match fs.next_frame(deadline)? {
+            .Some(frame) => fs.keep(frame.0, move frame.1),
+            .None => fail .Disconnected,
+        }
+    }
+    fs.unanswered = 0u64
+}
+
+priv fn FramedStream.send_frame(mut fs: FramedStream, kind: u8, body: [u8]) needs { ByteStream, SleepClock } fails { DeviceError } {
+    let coded = encode_frame(kind, body)
+    if fs.unanswered > 0u64 && fs.unanswered + coded.len() > fs.window {
+        fs.wait_for_the_device()?
+    }
+    fs.put(kind, coded)?
+}
+
+/// Send one output report. The frame has no report ID, and no zero bytes at the end.
+pub fn FramedStream.write_report(mut fs: FramedStream, report: [u8]) needs { ByteStream, SleepClock } fails { DeviceError } {
+    let end = report.len()
+    while end > 1u64 && report[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    if report.len() <= 1u64 {
+        fs.send_frame(FRAME_REPORT, [])?
+    } else {
+        fs.send_frame(FRAME_REPORT, report[1u64..end])?
+    }
+}
+
+/// Wait up to `timeout_ms` for one input report. The report has `INPUT_REPORT_SIZE` bytes, or
+/// `max_len` bytes if that is less.
+pub fn FramedStream.read_report(
+    mut fs: FramedStream,
+    max_len: u64,
+    timeout_ms: u64,
+) -> Option<Vec<u8>> needs { ByteStream, SleepClock } fails { DeviceError } {
+    let deadline = SleepClock.now_ns() + timeout_ms * 1_000_000u64
+    while true {
+        if fs.inputs.pop_front() is .Some(report) {
+            let size = std.num.min(max_len, INPUT_REPORT_SIZE)
+            let have = std.num.min(report.len(), size)
+            let out: Vec<u8> = Vec.with_capacity(size)
+            out.push_bytes(report[0u64..have])
+            out.resize_u8(size, 0u8)
+            return .Some(move out)
+        }
+        match fs.next_frame(deadline)? {
+            .Some(frame) => fs.keep(frame.0, move frame.1),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// The version of the device, `max_len` bytes at most: its version text with no send window.
+pub fn FramedStream.ask_version(mut fs: FramedStream, max_len: u64) -> Vec<u8> needs { ByteStream, SleepClock } fails { DeviceError } {
+    fs.version = .None
+    fs.send_frame(FRAME_ASK_VERSION, [])?
+    let deadline = SleepClock.now_ns() + VERSION_WAIT_MS * 1_000_000u64
+    while fs.version.is_none() {
+        match fs.next_frame(deadline)? {
+            .Some(frame) => fs.keep(frame.0, move frame.1),
+            .None => break,
+        }
+    }
+    let .Some(text) = std.mem.replace(mut fs.version, .None) else {
+        fail .Transport { message: "the device did not give its version" }
+    }
+    let n = std.num.min(version_parts(text).0, max_len)
+    text[0u64..n].to_vec()
+}
+
+/// The notes of the device that arrived and that no call returned yet.
+pub fn FramedStream.take_notes(mut fs: FramedStream) -> Vec<str> {
+    std.mem.replace(mut fs.notes, [])
+}
+
+// --- The devices on streams, next to the HID devices ---------------------------
+
+/// The path of each device on a stream starts with this text. No path of a HID interface does.
+pub const STREAM_PATH_START: str = "stream:"
+
+/// True: `path` is the path of a device on a stream.
+pub fn is_stream_path(path: str) -> bool {
+    path.starts_with(STREAM_PATH_START)
+}
+
+@derive(Copy, Eq, Show)
+priv enum SeatState {
+    /// No stream is open.
+    Idle,
+    /// The device answered, and no caller opened it yet.
+    Waiting,
+    /// A caller has the handle of the device.
+    Open,
+}
+
+/// One model on a stream, and the place where its device is.
+pub struct StreamSeat {
+    pub descriptor: Descriptor,
+    /// The text of the address: the value of the environment variable of the model, or the
+    /// default address of the model.
+    pub address_text: str,
+    state: SeatState,
+    conn: FramedStream,
+}
+
+/// State of `HidTransport.WithStreams`: the models on streams that have an address. See
+/// `StreamLink.address_text` and `StreamBox`.
+pub struct StreamDevices {
+    pub seats: Vec<StreamSeat>,
+}
+
+pub fn StreamDevices.new() -> StreamDevices {
+    StreamDevices { seats: [] }
+}
+
+/// Look for the device of the model of `descriptor` at the address `address_text`. A descriptor
+/// with no `stream` changes nothing.
+pub fn StreamDevices.add(mut d: StreamDevices, descriptor: Descriptor, address_text: str) {
+    if descriptor.stream.is_none() { return }
+    d.seats.push(StreamSeat {
+        descriptor: descriptor.clone(),
+        address_text: address_text.clone(),
+        state: .Idle,
+        conn: FramedStream.new(0u64),
+    })
+}
+
+/// True: a device on a stream is open.
+pub fn StreamDevices.is_open(d: StreamDevices) -> bool {
+    for seat in d.seats {
+        if seat.state == .Open { return true }
+    }
+    false
+}
+
+/// The notes that the devices sent for the log, with the model of each device.
+pub fn StreamDevices.take_notes(mut d: StreamDevices) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..d.seats.len() {
+        for note in d.seats[i].conn.take_notes() {
+            out.push("${d.seats[i].descriptor.model}: ${note}")
+        }
+    }
+    out
+}
+
+/// The `StreamDevices` of `HidTransport.WithStreams`, in a box of `std.hot`. The value is the
+/// handle of the box: a copy of the value is the same box. Thus each place that operates the
+/// device can provide the layer for the same devices: the loop of the application, and a
+/// function that the system calls while it runs a loop of its own. A lock in the frame of one
+/// function does not permit that.
+///
+/// The handle is for the thread that made the box. `release` ends the box.
+@derive(Copy, Eq, Show)
+pub struct StreamBox {
+    id: u64,
+}
+
+pub fn StreamBox.new(move devices: StreamDevices) -> StreamBox {
+    StreamBox { id: std.hot.box_new<StreamDevices>(move devices) }
+}
+
+/// Lend the devices to `body`. When `body` returns or fails, the devices are in the box again.
+/// `body` must not use the box.
+@inline
+pub fn StreamBox.with<R: ?Discard>(b: StreamBox, body: (mut StreamDevices) -> R from { body } fails E) -> R fails E {
+    let devices: StreamDevices = std.hot.box_take<StreamDevices>(b.id)
+    defer std.hot.box_put<StreamDevices>(b.id, move devices)
+    body(mut devices)?
+}
+
+/// End the box. A stream that is open stays open: close each device before.
+pub fn StreamBox.release(b: StreamBox) {
+    std.hot.box_drop<StreamDevices>(b.id)
+}
+
+priv fn StreamSeat.path(seat: StreamSeat) -> str {
+    "${STREAM_PATH_START}${seat.descriptor.model}"
+}
+
+priv fn StreamSeat.shut(mut seat: StreamSeat) needs { ByteStream } {
+    if seat.state != .Idle {
+        ByteStream.close(seat.conn.stream)
+    }
+    seat.state = .Idle
+    seat.conn = FramedStream.new(0u64)
+}
+
+priv fn starts_with_bytes(data: [u8], start: str) -> bool {
+    let want = std.bytes.of_str(start)
+    data.len() >= want.len() && data[0u64..want.len()] == want
+}
+
+/// Connect to the device of the seat. `.None`: no device is at the address now. A stream has
+/// no bus that shows its devices: to find a device is to connect to it. A device on a serial
+/// port that does not give the version text of the model is an error, and it gets no command.
+priv fn StreamSeat.look(mut seat: StreamSeat) -> Option<Found> needs { ByteStream, SleepClock } fails { DeviceError } {
+    if seat.state == .Open {
+        return .None
+    }
+    // A stream of an earlier look that no caller opened: start again.
+    seat.shut()
+    let .Some(link) = seat.descriptor.stream else { return .None }
+    let .Some(address) = StreamAddress.parse(seat.address_text) else {
+        fail .Transport {
+            message: "the value of ${link.address_variable} is not an address such as 127.0.0.1:7421, serial, or serial:/dev/cu.usbmodem1",
+        }
+    }
+    let .Some(id) = ByteStream.open(address, link.port_text)? else { return .None }
+    seat.conn = FramedStream.new(id)
+    seat.state = .Waiting
+    if !(address is .Tcp { .. }) {
+        let version = try { seat.conn.ask_version(20u64)? }
+        let is_model = match version {
+            .Ok(text) => starts_with_bytes(text, link.version_start),
+            // The port went away during the question.
+            .Err(.Disconnected) => {
+                seat.shut()
+                return .None
+            },
+            .Err(_) => false,
+        }
+        if !is_model {
+            seat.shut()
+            fail .Transport {
+                message: "the device at ${address.text()} is not a ${seat.descriptor.name}",
+            }
+        }
+    }
+    .Some(Found {
+        vid: 0u16,
+        pid: 0u16,
+        product: seat.descriptor.name.clone(),
+        serial: .None,
+        usage_page: 0u16,
+        interface: -1,
+        path: seat.path(),
+        stream_model: .Some(seat.descriptor.model.clone()),
+    })
+}
+
+priv fn StreamDevices.index_of_path(d: StreamDevices, path: str) -> Option<u64> {
+    for i in 0u64..d.seats.len() {
+        if d.seats[i].path() == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the seat whose device is open with the path `path`.
+priv fn StreamDevices.open_seat(d: StreamDevices, path: str) -> u64 fails { DeviceError } {
+    let .Some(i) = d.index_of_path(path) else { fail .Disconnected }
+    if d.seats[i].state != .Open { fail .Disconnected }
+    i
+}
+
+/// Connect to each device on a stream that is not open. See `StreamSeat.look`.
+pub fn StreamDevices.look(mut d: StreamDevices) -> Vec<Found> needs { ByteStream, SleepClock } fails { DeviceError } {
+    let out: Vec<Found> = []
+    for i in 0u64..d.seats.len() {
+        if d.seats[i].look()? is .Some(found) {
+            out.push(move found)
+        }
+    }
+    out
+}
+
+/// Give the handle of the device `found`, which `look` found. With no look before, the
+/// function looks first.
+pub fn StreamDevices.open(mut d: StreamDevices, found: Found) -> HidHandle needs { ByteStream, SleepClock } fails { DeviceError } {
+    let .Some(i) = d.index_of_path(found.path) else { fail .DeviceNotFound }
+    if d.seats[i].state == .Open {
+        fail .PermissionDenied
+    }
+    if d.seats[i].state == .Idle {
+        let _ = d.seats[i].look()?
+    }
+    if d.seats[i].state != .Waiting {
+        fail .DeviceNotFound
+    }
+    d.seats[i].state = .Open
+    HidHandle.new(d.seats[i].conn.stream, found.path.clone())
+}
+
+pub fn StreamDevices.write(mut d: StreamDevices, path: str, report: [u8]) needs { ByteStream, SleepClock } fails { DeviceError } {
+    let i = d.open_seat(path)?
+    d.seats[i].conn.write_report(report)?
+}
+
+pub fn StreamDevices.read(
+    mut d: StreamDevices,
+    path: str,
+    max_len: u64,
+    timeout_ms: u64,
+) -> Option<Vec<u8>> needs { ByteStream, SleepClock } fails { DeviceError } {
+    let i = d.open_seat(path)?
+    d.seats[i].conn.read_report(max_len, timeout_ms)?
+}
+
+/// The version text of the device. A stream has no feature reports: each report ID gives the
+/// version text.
+pub fn StreamDevices.version(mut d: StreamDevices, path: str, max_len: u64) -> Vec<u8> needs { ByteStream, SleepClock } fails { DeviceError } {
+    let i = d.open_seat(path)?
+    d.seats[i].conn.ask_version(max_len)?
+}
+
+pub fn StreamDevices.close(mut d: StreamDevices, path: str) needs { ByteStream } {
+    if d.index_of_path(path) is .Some(i) {
+        d.seats[i].shut()
+    }
+}
+
+/// The HID devices of the layer below, and before them the devices on streams.
+///
+/// The layer stacks above a `HidTransport` layer: `provide { HidTransport.Live,
+/// HidTransport.WithStreams(state) }`. A call for a HID interface goes to the layer below with
+/// no change. A device on a stream is first in the list, thus `select_device` selects it.
+pub layer HidTransport.WithStreams(state: StreamBox): HidTransport needs { HidTransport, ByteStream, SleepClock } {
+    fn list_devices() -> Vec<Found> fails { DeviceError } {
+        let found = state.with { s => s.look()? }
+        let rest = HidTransport.list_devices()?
+        for f in rest {
+            found.push(f.clone())
+        }
+        found
+    }
+    fn open(found: Found) -> HidHandle fails { DeviceError } {
+        if found.stream_model.is_none() {
+            return HidTransport.open(found)?
+        }
+        let _ = found.openable()?
+        state.with { s => s.open(found)? }
+    }
+    fn write(handle: HidHandle, report: [u8]) -> () fails { DeviceError } {
+        if !is_stream_path(handle.path) {
+            return HidTransport.write(handle, report)?
+        }
+        state.with { s => s.write(handle.path, report)? }
+    }
+    fn read_timeout(handle: HidHandle, max_len: u64, timeout_ms: u64) -> Option<Vec<u8>> fails { DeviceError } {
+        if !is_stream_path(handle.path) {
+            return HidTransport.read_timeout(handle, max_len, timeout_ms)?
+        }
+        state.with { s => s.read(handle.path, max_len, timeout_ms)? }
+    }
+    fn get_feature_report(handle: HidHandle, report_id: u8, max_len: u64) -> Vec<u8> fails { DeviceError } {
+        if !is_stream_path(handle.path) {
+            return HidTransport.get_feature_report(handle, report_id, max_len)?
+        }
+        state.with { s => s.version(handle.path, max_len)? }
+    }
+    fn close(move handle: HidHandle) -> () {
+        if !is_stream_path(handle.path) {
+            HidTransport.close(move handle)
+            return
+        }
+        let path = handle.path.clone()
+        handle.release()
+        state.with { s => s.close(path) }
+    }
+}

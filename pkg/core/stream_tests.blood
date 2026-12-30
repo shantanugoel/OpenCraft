@@ -1,0 +1,834 @@
+namespace oc.core
+
+priv fn drop_stream_mutex(move m: std.sync.Mutex<FakeStreamState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn drop_stream_clock(move m: std.sync.Mutex<FakeClockState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+/// The input report of key `code` with `state`, with no zero bytes at its end.
+priv fn key_report(code: u8, state: u8) -> Vec<u8> {
+    [65u8, 67u8, 75u8, 0u8, 0u8, 79u8, 75u8, 0u8, 0u8, code, state]
+}
+
+/// An output report of 1025 bytes that starts with `start` after the report ID.
+priv fn padded_report(start: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0u8]
+    out.push_bytes(start)
+    out.resize_u8(1025u64, 0u8)
+    out
+}
+
+/// An output report of 1025 bytes with no zero byte after the report ID.
+priv fn full_report() -> Vec<u8> {
+    let out: Vec<u8> = [0u8]
+    for i in 0u64..1024u64 {
+        out.push((i % 251u64 + 1u64).to_u8())
+    }
+    out
+}
+
+priv fn frame_kinds(frames: [(u8, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in frames { out.push(f.0) }
+    out
+}
+
+// --- Frame format --------------------------------------------------------------
+
+test "crc is ccitt false" {
+    // The check value of CRC-16/CCITT-FALSE.
+    assert crc16(b"123456789") == 0x29B1u16
+}
+
+test "cobs gives no zero and comes back" {
+    let long: Vec<u8> = []
+    for i in 0u64..700u64 {
+        long.push((i % 255u64 + 1u64).to_u8())
+    }
+    let sevens: Vec<u8> = Vec.filled(254u64, 7u8)
+    let cases: Vec<Vec<u8>> = [[], [0u8], [1u8], [0u8, 0u8, 5u8, 0u8], move sevens, move long]
+    for data in cases {
+        let coded = cobs_encode(data)
+        for b in coded { assert b != 0u8 }
+        assert cobs_decode(coded) == .Some(data.clone())
+    }
+    // The known examples of the COBS paper.
+    assert cobs_encode([0x00u8]) == [0x01u8, 0x01u8]
+    assert cobs_encode([0x11u8, 0x22u8, 0x00u8, 0x33u8]) == [0x03u8, 0x11u8, 0x22u8, 0x02u8, 0x33u8]
+    // Data that is not valid.
+    assert cobs_decode([0x05u8, 0x01u8]) == .None
+    assert cobs_decode([0x02u8, 0x01u8, 0x00u8]) == .None
+}
+
+test "a frame comes back and a changed frame does not" {
+    let frame = encode_frame(FRAME_INPUT, key_report(0x02u8, 0x01u8))
+    assert frame[frame.len() - 1u64] == 0u8
+    let coded = frame[0u64..frame.len() - 1u64].to_vec()
+    assert decode_frame(coded) == .Some((FRAME_INPUT, key_report(0x02u8, 0x01u8)))
+    coded[3] = coded[3] ^ 0x40u8
+    assert decode_frame(coded) == .None
+    assert decode_frame([]) == .None
+    // An empty body is a frame.
+    let ask = encode_frame(FRAME_ASK_VERSION, [])
+    assert decode_frame(ask[0u64..ask.len() - 1u64]) == .Some((FRAME_ASK_VERSION, []))
+}
+
+test "property: a frame of arbitrary bytes comes back" {
+    verify.property(verify.TrialOptions { seed: 7401u64, trials: 200u64, name: "frame-rt" }) { mut t =>
+        let len = t.pick(600u64)
+        let body: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            body.push(t.pick(256u64).to_u8())
+        }
+        let kind = t.pick(256u64).to_u8()
+        let frame = encode_frame(kind, body)
+        let end = frame.len() - 1u64
+        let no_zero = for i in 0u64..end {
+            if frame[i] == 0u8 { break false }
+        } else {
+            true
+        }
+        no_zero && frame[end] == 0u8 && decode_frame(frame[0u64..end]) == .Some((kind, body.clone()))
+    }
+}
+
+test "property: decode_frame never traps on arbitrary bytes" {
+    verify.property(verify.TrialOptions { seed: 7402u64, trials: 300u64, name: "frame-total" }) { mut t =>
+        let len = t.pick(300u64)
+        let bytes: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            bytes.push(t.pick(256u64).to_u8())
+        }
+        let _ = decode_frame(bytes)
+        true
+    }
+}
+
+// --- The address of a stream ---------------------------------------------------
+
+test "the forms of a stream address" {
+    assert StreamAddress.parse("127.0.0.1:7421") == .Some(.Tcp { host: "127.0.0.1", port: 7421u16 })
+    assert StreamAddress.parse(" tcp:localhost:7421 ") == .Some(.Tcp { host: "localhost", port: 7421u16 })
+    assert StreamAddress.parse("[::1]:7421") == .Some(.Tcp { host: "::1", port: 7421u16 })
+    assert StreamAddress.parse("serial") == .Some(.FirstSerial)
+    assert StreamAddress.parse("serial:/dev/cu.usbmodem1") == .Some(.Serial { path: "/dev/cu.usbmodem1" })
+    assert StreamAddress.parse("serial:") == .None
+    assert StreamAddress.parse("") == .None
+    assert StreamAddress.parse("127.0.0.1") == .None
+    assert StreamAddress.parse(":7421") == .None
+    assert StreamAddress.parse("127.0.0.1:0") == .None
+    assert StreamAddress.parse("127.0.0.1:65536") == .None
+    assert StreamAddress.parse("127.0.0.1:port") == .None
+    // The text of an address has the form that `parse` reads.
+    let all: Vec<StreamAddress> = [
+        .Tcp { host: "127.0.0.1", port: 7421u16 },
+        .Serial { path: "/dev/cu.usbmodem1" },
+        .FirstSerial,
+    ]
+    for a in all {
+        assert StreamAddress.parse(a.text()) == .Some(a.clone())
+    }
+}
+
+// --- Frames on one stream ------------------------------------------------------
+
+test "a report goes out with no report id and no zeros at the end" {
+    let st = std.sync.Mutex.new(FakeStreamState.new())
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        fs.write_report(padded_report(b"CRT\x00\x00DIS"))?
+        let written = st.with { s => s.written.clone() }
+        assert written == encode_frame(FRAME_REPORT, b"CRT\x00\x00DIS")
+    }
+}
+
+test "an input report comes back with the size of a hid report" {
+    let s0 = FakeStreamState.new()
+    s0.push_frame(FRAME_INPUT, key_report(0x02u8, 0x01u8))
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        let .Some(report) = fs.read_report(1024u64, 5u64)? else { assert false; return }
+        assert report.len() == INPUT_REPORT_SIZE
+        assert report[0u64..11u64] == key_report(0x02u8, 0x01u8)
+        for i in 11u64..report.len() { assert report[i] == 0u8 }
+        assert fs.read_report(1024u64, 5u64)? == .None
+    }
+}
+
+test "a frame with a wrong crc is dropped and the next one arrives" {
+    let s0 = FakeStreamState.new()
+    let bad = encode_frame(FRAME_INPUT, key_report(0x01u8, 0x01u8))
+    bad[3] = bad[3] ^ 0x40u8
+    s0.incoming.push_bytes(bad)
+    s0.push_frame(FRAME_INPUT, key_report(0x03u8, 0x00u8))
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        let .Some(report) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert report[9] == 0x03u8
+    }
+}
+
+test "the version arrives and an input report before it is kept" {
+    let s0 = FakeStreamState.new()
+    s0.push_frame(FRAME_INPUT, key_report(0x05u8, 0x01u8))
+    s0.push_frame(FRAME_VERSION, b"macrodeck 1")
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        assert fs.ask_version(20u64)? == b"macrodeck 1"
+        let written = st.with { s => s.written.clone() }
+        assert written == encode_frame(FRAME_ASK_VERSION, [])
+        let .Some(report) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert report[9] == 0x05u8
+        // A version text that is longer than the caller can hold is cut.
+        st.with { s => s.push_frame(FRAME_VERSION, b"macrodeck 1") }
+        assert fs.ask_version(5u64)? == b"macro"
+    }
+}
+
+test "a device that gives no version is an error" {
+    let st = std.sync.Mutex.new(FakeStreamState.new())
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        let r = try { fs.ask_version(20u64)? }
+        assert r is .Err(.Transport { .. })
+    }
+}
+
+test "a frame of an unknown type is dropped and a note is kept during each kind of read" {
+    // A device can send a frame type that this code does not know, for example 0x83. One such
+    // frame is before an input report, one is before the version, and one has nothing after it.
+    let s0 = FakeStreamState.new()
+    s0.push_frame(0x83u8, b"page 1")
+    s0.push_frame(FRAME_INPUT, key_report(0x05u8, 0x01u8))
+    s0.push_frame(FRAME_NOTE, b"started")
+    s0.push_frame(0x83u8, b"profile 2")
+    s0.push_frame(0x7Fu8, [])
+    s0.push_frame(FRAME_VERSION, b"macrodeck 1")
+    s0.push_frame(0x83u8, b"hello")
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        // The unknown frame is not an input report and not an error.
+        let .Some(report) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert report[9] == 0x05u8
+        assert fs.ask_version(20u64)? == b"macrodeck 1"
+        assert fs.read_report(512u64, 5u64)? == .None
+        assert fs.take_notes() == ["started"]
+        assert fs.take_notes().is_empty()
+        // The transport read all the bytes, and it wrote only the request for the version.
+        assert st.with { s => s.incoming_head == s.incoming.len() }
+        let asked = st.with { s => s.written_frames() }
+        assert frame_kinds(asked) == [FRAME_ASK_VERSION]
+        // A report after the unknown frames arrives.
+        st.with { s => s.push_frame(FRAME_INPUT, key_report(0x06u8, 0x01u8)) }
+        let .Some(next) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert next[9] == 0x06u8
+    }
+}
+
+test "the device gets one window and then must answer" {
+    // Three reports of 1024 bytes fit in the window. Before the fourth, the transport asks and
+    // waits for the answer. An input report that comes before the answer is kept.
+    let s0 = FakeStreamState.new()
+    s0.push_frame(FRAME_INPUT, key_report(0x05u8, 0x01u8))
+    s0.push_frame(FRAME_VERSION, b"macrodeck 1")
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        let report = full_report()
+        for _ in 0u64..4u64 {
+            fs.write_report(report)?
+        }
+        let frames = st.with { s => s.written_frames() }
+        assert frame_kinds(frames) == [FRAME_REPORT, FRAME_REPORT, FRAME_REPORT, FRAME_ASK_VERSION, FRAME_REPORT]
+        assert frames[0].1 == report[1u64..report.len()]
+        let .Some(input) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert input[9] == 0x05u8
+
+        // With no answer, the next window does not go out: the device counts as gone, and no
+        // byte of the report after the request is written.
+        let before = st.with { s => s.written_frames().len() }
+        let failed: Option<DeviceError> = for _ in 0u64..4u64 {
+            let r = try { fs.write_report(report)? }
+            if r is .Err(e) { break .Some(e) }
+        } else {
+            .None
+        }
+        assert failed == .Some(.Disconnected)
+        let after = st.with { s => s.written_frames() }
+        assert after.len() > before
+        assert after[after.len() - 1u64].0 == FRAME_ASK_VERSION
+    }
+}
+
+test "the send window in a version text" {
+    assert version_parts(b"macrodeck 1") == (11u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 w=32768") == (11u64, 32768u64)
+    assert version_parts(b"macrodeck 1 w=256") == (11u64, 256u64)
+    assert version_parts(b"macrodeck 1 w=1048576") == (11u64, 1048576u64)
+    // A value that is not in the limits is not used, and it is not a part of the version.
+    assert version_parts(b"macrodeck 1 w=64") == (11u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 w=0") == (11u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 w=2000000") == (11u64, SEND_WINDOW)
+    // Only the end of the text, and only with the 3 bytes before the number.
+    assert version_parts(b"macrodeck 1 w=32768 x") == (21u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 w=") == (14u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 w32768") == (18u64, SEND_WINDOW)
+    assert version_parts(b"macrodeck 1 x=32768") == (19u64, SEND_WINDOW)
+    assert version_parts(b"w=32768") == (7u64, SEND_WINDOW)
+    assert version_parts(b" w=999999999") == (12u64, SEND_WINDOW)
+    assert version_parts(b"32768") == (5u64, SEND_WINDOW)
+    assert version_parts(b"") == (0u64, SEND_WINDOW)
+}
+
+test "property: version_parts never traps and its window is in the limits" {
+    verify.property(verify.TrialOptions { seed: 7403u64, trials: 400u64, name: "version-parts" }) { mut t =>
+        // Arbitrary bytes, and then often the start of a send window and some digits.
+        let len = t.pick(24u64)
+        let text: Vec<u8> = Vec.with_capacity(len + 16u64)
+        for _ in 0u64..len {
+            text.push(t.pick(256u64).to_u8())
+        }
+        if t.pick(4u64) > 0u64 {
+            text.push_bytes(b" w=")
+        }
+        for _ in 0u64..t.pick(12u64) {
+            text.push(0x30u8 + t.pick(10u64).to_u8())
+        }
+        let parts = version_parts(text)
+        parts.0 <= text.len() && (parts.1 == SEND_WINDOW || (parts.1 >= LOWEST_WINDOW && parts.1 <= HIGHEST_WINDOW))
+    }
+}
+
+test "a device that gives a larger send window gets more before it must answer" {
+    // The device gives a send window of 8192 bytes in its version text: 7 reports of 1024 bytes
+    // fit in it. The version that the caller gets has no send window in it.
+    let s0 = FakeStreamState.new()
+    s0.push_frame(FRAME_VERSION, b"macrodeck 1 w=8192")
+    s0.push_frame(FRAME_VERSION, b"macrodeck 1 w=8192")
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        assert fs.ask_version(20u64)? == b"macrodeck 1"
+        let report = full_report()
+        for _ in 0u64..9u64 {
+            fs.write_report(report)?
+        }
+        let frames = st.with { s => s.written_frames() }
+        assert frame_kinds(frames) == [
+            FRAME_ASK_VERSION,
+            FRAME_REPORT, FRAME_REPORT, FRAME_REPORT, FRAME_REPORT, FRAME_REPORT, FRAME_REPORT, FRAME_REPORT,
+            FRAME_ASK_VERSION,
+            FRAME_REPORT, FRAME_REPORT,
+        ]
+
+        // A device that gives no send window later has `SEND_WINDOW` again.
+        st.with { s => s.push_frame(FRAME_VERSION, b"macrodeck 1") }
+        assert fs.ask_version(20u64)? == b"macrodeck 1"
+        st.with { s => s.push_frame(FRAME_VERSION, b"macrodeck 1") }
+        let before = st.with { s => s.written_frames().len() }
+        for _ in 0u64..4u64 {
+            fs.write_report(report)?
+        }
+        let after = st.with { s => s.written_frames() }
+        let kinds = frame_kinds(after[before..after.len()])
+        assert kinds == [FRAME_REPORT, FRAME_ASK_VERSION, FRAME_REPORT, FRAME_REPORT, FRAME_REPORT]
+    }
+}
+
+test "a closed stream is a disconnection" {
+    let s0 = FakeStreamState.new()
+    s0.closed = true
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        let r = try { fs.read_report(512u64, 5u64)? }
+        assert r is .Err(.Disconnected)
+        let w = try { fs.write_report(padded_report(b"CRT\x00\x00DIS"))? }
+        assert w is .Err(.Disconnected)
+    }
+}
+
+test "bytes with no end of a frame are dropped" {
+    let s0 = FakeStreamState.new()
+    s0.read_part = 1024u64
+    for _ in 0u64..5000u64 { s0.incoming.push(0x41u8) }
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    provide { ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let fs = FramedStream.new(1u64)
+        assert fs.read_report(512u64, 5u64)? == .None
+        // The frame after the bytes arrives.
+        st.with { s =>
+            s.incoming.push(0u8)
+            s.push_frame(FRAME_INPUT, key_report(0x04u8, 0x01u8))
+        }
+        let .Some(report) = fs.read_report(512u64, 5u64)? else { assert false; return }
+        assert report[9] == 0x04u8
+    }
+}
+
+// --- A model on a stream -------------------------------------------------------
+
+priv fn drop_hid_state(move m: std.sync.Mutex<FakeHidState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn macrodeck_descriptor() -> Descriptor {
+    match find_stream_descriptor("macrodeck") {
+        .Some(d) => d,
+        .None => descriptors()[0].clone(),
+    }
+}
+
+/// The devices on streams: the macrodeck at `address`.
+priv fn pad_at(address: str) -> StreamDevices {
+    let d = StreamDevices.new()
+    d.add(macrodeck_descriptor(), address)
+    d
+}
+
+priv fn n4_found() -> Found {
+    Found {
+        vid: 0x5548u16,
+        pid: 0x1023u16,
+        product: "Test device",
+        serial: .None,
+        usage_page: 0xFFA0u16,
+        interface: 0,
+        path: "test-n4-pro",
+        stream_model: .None,
+    }
+}
+
+test "macrodeck descriptor layout and input codes" {
+    let .Some(desc) = find_stream_descriptor("macrodeck") else { assert false; return }
+    assert desc.name == "Macrodeck"
+    assert desc.packet_size == 1024u64
+    assert desc.surfaces.len() == 6u64
+    assert desc.slot_surfaces().len() == 6u64
+    assert desc.controls.len() == 9u64
+    assert desc.knob_count() == 3u64
+    assert desc.display_size() == (448u16, 288u16)
+    assert desc.background().is_none()
+    for n in 1u8..7u8 {
+        let .Some(surf) = desc.surface_at_slot(n) else { assert false; return }
+        assert surf.id == SurfaceId.new(.KeyFace, n)
+        assert surf.width == 128u16 && surf.height == 128u16
+        assert surf.rotation == .Deg0
+    }
+    assert desc.surface_at_slot(7u8).is_none()
+    assert desc.settings == SettingsSupport { lowest_brightness: 5u8, knob_lights: 0u8, haptic: false }
+    let .Some(link) = desc.stream else { assert false; return }
+    assert link.address_variable == "OPENCRAFT_MACRODECK"
+    assert link.default_address == "serial"
+    // The keys are in 2 rows of 3, with keys 4 to 6 in row 1. The knobs are one row.
+    let .Some(key4) = desc.control(ControlId.new(.Key, 4u8)) else { assert false; return }
+    assert key4.position == Position { row: 1u8, column: 1u8 }
+    let .Some(key3) = desc.control(ControlId.new(.Key, 3u8)) else { assert false; return }
+    assert key3.position == Position { row: 2u8, column: 3u8 }
+    for n in 1u8..4u8 {
+        let .Some(knob) = desc.control(ControlId.new(.Knob, n)) else { assert false; return }
+        assert knob.position == Position { row: 1u8, column: n }
+        assert knob.surface.is_none() && knob.feedback_surface.is_none()
+    }
+
+    let seen: Set<u8> = Set.new()
+    for c in desc.controls {
+        for code in c.codes.all() {
+            assert !seen.contains(code)
+            let _ = seen.insert(code)
+        }
+    }
+    assert decode(desc, key_report(0x04u8, 0x01u8)) ==
+        .Input(InputEvent { control: ControlId.new(.Key, 4u8), gesture: .Press })
+    assert decode(desc, key_report(0x12u8, 0x00u8)) ==
+        .Input(InputEvent { control: ControlId.new(.Knob, 2u8), gesture: .TurnLeft })
+    assert decode(desc, key_report(0x23u8, 0x00u8)) ==
+        .Input(InputEvent { control: ControlId.new(.Knob, 3u8), gesture: .TurnRight })
+    assert decode(desc, key_report(0x31u8, 0x01u8)) ==
+        .Input(InputEvent { control: ControlId.new(.Knob, 1u8), gesture: .Push })
+}
+
+test "a hid interface does not get the descriptor of a model on a stream" {
+    // The macrodeck has the USB identifiers 0:0 in the table. A HID interface with these
+    // identifiers and a vendor usage page is not a macrodeck.
+    assert find_descriptor(0u16, 0u16).is_none()
+    let hid = Found {
+        vid: 0u16,
+        pid: 0u16,
+        product: "Other device",
+        serial: .None,
+        usage_page: 0xFF00u16,
+        interface: 0,
+        path: "other",
+        stream_model: .None,
+    }
+    assert hid.descriptor().is_none()
+    let chosen = try { select_device([hid.clone()])? }
+    assert chosen is .Err(.DeviceNotFound)
+    let opened = try { hid.openable()? }
+    assert opened is .Err(.DeviceNotFound)
+    // A model that is not in the table is not found on a stream.
+    assert find_stream_descriptor("n4-pro").is_none()
+    assert find_stream_descriptor("other").is_none()
+}
+
+test "a device on a stream is first in the list and gets the reports as frames" {
+    let h = FakeHidState.new()
+    h.devices.push(n4_found())
+    let hid_state = std.sync.Mutex.new(move h)
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.answers = .Some(b"macrodeck 1".to_vec())
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("127.0.0.1:7421"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let found = HidTransport.list_devices()?
+        assert found.len() == 2u64
+        assert found[0].stream_model == .Some("macrodeck")
+        assert found[0].product == "Macrodeck"
+        assert is_stream_path(found[0].path)
+        assert found[1] == n4_found()
+        assert st.with { s => s.last_address.clone() } == .Some(.Tcp { host: "127.0.0.1", port: 7421u16 })
+        // A TCP address is the address of a simulator: no question before the open.
+        assert st.with { s => s.written.is_empty() }
+
+        let target = select_device(found)?
+        assert target.stream_model == .Some("macrodeck")
+        {
+        let dev = Device.open(target)?
+        defer dev.close()
+        assert dev.descriptor.model == "macrodeck"
+        assert pads.with { s => s.is_open() }
+        assert dev.firmware_version()? == "macrodeck 1"
+
+        st.with { s => s.written.clear() }
+        dev.start(80u8)?
+        let frames = st.with { s => s.written_frames() }
+        assert frames.len() == 4u64
+        assert frames[0] == (FRAME_REPORT, b"CRT\x00\x00DIS".to_vec())
+        assert frames[1] == (FRAME_REPORT, [67u8, 82u8, 84u8, 0u8, 0u8, 76u8, 73u8, 71u8, 0u8, 0u8, 80u8])
+        assert frames[3] == (FRAME_REPORT, b"CRT\x00\x00STP".to_vec())
+        // No report of the pad goes to a HID interface.
+        assert hid_state.with { s => s.writes.is_empty() && s.open_count == 0u64 }
+
+        st.with { s => s.push_frame(FRAME_INPUT, key_report(0x06u8, 0x01u8)) }
+        let .Some(report) = dev.read(5u64)? else { assert false; return }
+        assert decode(dev.descriptor, report) ==
+            .Input(InputEvent { control: ControlId.new(.Key, 6u8), gesture: .Press })
+        assert dev.read(5u64)? == .None
+
+        // While the pad is open, the list has no second pad.
+        assert HidTransport.list_devices()? == [n4_found()]
+        }
+        assert !pads.with { s => s.is_open() }
+        assert st.with { s => s.open_count == 1u64 && s.close_count == 1u64 }
+    }
+}
+
+test "the hid devices are as before when no device is on a stream" {
+    let h = FakeHidState.new()
+    h.devices.push(n4_found())
+    h.set_feature(0x01u8, [86u8, 49u8, 0u8])
+    let hid_state = std.sync.Mutex.new(move h)
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.present = false
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("serial"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let found = HidTransport.list_devices()?
+        assert found == [n4_found()]
+        assert st.with { s => s.last_address.clone() } == .Some(.FirstSerial)
+        assert st.with { s => s.last_port_text.clone() } == "macrodeck"
+        {
+        let dev = Device.open(select_device(found)?)?
+        defer dev.close()
+        assert dev.descriptor.model == "n4-pro"
+        assert dev.firmware_version()? == "V1"
+        dev.keep_alive()?
+        assert hid_state.with { s => s.writes.len() } == 1u64
+        hid_state.with { s => s.push_input(key_report(0x01u8, 0x01u8)) }
+        assert dev.read(5u64)? == .Some(key_report(0x01u8, 0x01u8))
+        }
+        assert hid_state.with { s => s.open_count == 1u64 && s.close_count == 1u64 }
+        assert st.with { s => s.written.is_empty() && s.open_count == 0u64 }
+    }
+
+    // With no address, the layer looks for no device.
+    let none = StreamBox.new(StreamDevices.new())
+    defer none.release()
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(none), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        assert HidTransport.list_devices()? == [n4_found()]
+    }
+}
+
+test "a device on a serial port must give the version text of the model" {
+    let hid_state = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.answers = .Some(b"other 2".to_vec())
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("serial:/dev/cu.usbmodem1"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        // A device of an other type is an error. It gets the question and no command, and the
+        // port is closed.
+        let wrong = try { HidTransport.list_devices()? }
+        assert wrong is .Err(.Transport { .. })
+        assert st.with { s => s.last_address.clone() } == .Some(.Serial { path: "/dev/cu.usbmodem1" })
+        let asked = st.with { s => s.written_frames() }
+        assert frame_kinds(asked) == [FRAME_ASK_VERSION]
+        assert st.with { s => s.open_count == 1u64 && s.close_count == 1u64 }
+
+        // A device that gives no answer is also an error.
+        st.with { s => s.answers = .None }
+        let silent = try { HidTransport.list_devices()? }
+        assert silent is .Err(.Transport { .. })
+        assert st.with { s => s.close_count } == 2u64
+
+        // A port that goes away during the question is not there.
+        st.with { s => s.closed = true }
+        assert HidTransport.list_devices()?.is_empty()
+        assert st.with { s => s.close_count } == 3u64
+
+        // The pad gives its version text, and it is in the list.
+        st.with { s =>
+            s.closed = false
+            s.answers = .Some(b"macrodeck 1".to_vec())
+        }
+        let found = HidTransport.list_devices()?
+        assert found.len() == 1u64
+        assert found[0].stream_model == .Some("macrodeck")
+
+        // A second look with no open between closes the stream and connects again.
+        let again = HidTransport.list_devices()?
+        assert again.len() == 1u64
+        assert st.with { s => s.open_count == 5u64 && s.close_count == 4u64 }
+    }
+}
+
+test "a model on a stream has its default address when its variable has no value" {
+    let .Some(link) = macrodeck_descriptor().stream else { assert false; return }
+    // No variable, or a variable with no text: the pad on USB.
+    assert link.address_text(.None) == .Some("serial")
+    assert link.address_text(.Some("")) == .Some("serial")
+    assert link.address_text(.Some("  ")) == .Some("serial")
+    // The value of the variable is the address, with no spaces around it.
+    assert link.address_text(.Some("127.0.0.1:7421")) == .Some("127.0.0.1:7421")
+    assert link.address_text(.Some(" serial:/dev/cu.usbmodem1 ")) == .Some("serial:/dev/cu.usbmodem1")
+    // A text that is no address stays, so that the user gets the error message.
+    assert link.address_text(.Some("usb")) == .Some("usb")
+    // `off` stops the search.
+    assert link.address_text(.Some("off")).is_none()
+    assert link.address_text(.Some(" OFF ")).is_none()
+    assert StreamAddress.parse(link.default_address) == .Some(.FirstSerial)
+
+    // A model with no default address: only the variable gives an address.
+    let only_variable = StreamLink {
+        address_variable: link.address_variable.clone(),
+        default_address: "",
+        version_start: link.version_start.clone(),
+        port_text: link.port_text.clone(),
+    }
+    assert only_variable.address_text(.None).is_none()
+    assert only_variable.address_text(.Some("")).is_none()
+    assert only_variable.address_text(.Some("serial")) == .Some("serial")
+    assert only_variable.address_text(.Some("off")).is_none()
+}
+
+test "an address that has no form and a port that does not open are errors" {
+    let hid_state = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_state(move hid_state)
+    let st = std.sync.Mutex.new(FakeStreamState.new())
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let bad = StreamBox.new(pad_at("usb"))
+    defer bad.release()
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(bad), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let r = try { HidTransport.list_devices()? }
+        match r {
+            .Err(.Transport { message }) => assert message.contains("OPENCRAFT_MACRODECK"),
+            _ => assert false,
+        }
+        assert st.with { s => s.open_count } == 0u64
+    }
+
+    let pads = StreamBox.new(pad_at("serial"))
+    defer pads.release()
+    st.with { s => s.open_error = .Some("the port is in use") }
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let r = try { HidTransport.list_devices()? }
+        assert r == .Err(.Transport { message: "the port is in use" })
+    }
+}
+
+test "link connects to a device on a stream and connects again after it goes away" {
+    let hid_state = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.answers = .Some(b"macrodeck 1".to_vec())
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("serial"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), HidTransport.WithStreams(pads), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let link = Link.new()
+        defer link.close()
+        assert link.next_event(100u64)? == .Connected
+        assert link.device_view()?.descriptor.model == "macrodeck"
+
+        st.with { s => s.push_frame(FRAME_INPUT, key_report(0x02u8, 0x01u8)) }
+        let .Input(report) = link.next_event(100u64)? else { assert false; return }
+        assert report.len() == INPUT_REPORT_SIZE
+        assert report[9] == 0x02u8
+
+        // The keep-alive command is a frame as each other report.
+        st.with { s => s.written.clear() }
+        clk.with { c => c.now_ns += KEEP_ALIVE_INTERVAL_NS }
+        assert link.next_event(10u64)? == .Timeout
+        assert st.with { s => s.written_frames() } == [(FRAME_REPORT, b"CRT\x00\x00CONNECT".to_vec())]
+
+        // The pad goes away: the stream is closed, and the link looks for a device again.
+        st.with { s =>
+            s.closed = true
+            s.present = false
+        }
+        assert link.next_event(10u64)? == .Disconnected
+        assert !pads.with { s => s.is_open() }
+        assert st.with { s => s.close_count } == 1u64
+        assert link.next_event(10u64)? == .Timeout
+
+        st.with { s =>
+            s.closed = false
+            s.present = true
+        }
+        clk.with { c => c.now_ns += RETRY_INTERVAL_NS }
+        assert link.next_event(10u64)? == .Connected
+        assert st.with { s => s.open_count } == 2u64
+    }
+}
+
+/// What the application does: the layer goes above a `HidTransport` that an outer `provide`
+/// gave.
+priv fn list_with_streams(pads: StreamBox) -> Vec<Found> needs { HidTransport, ByteStream, SleepClock } fails { DeviceError } {
+    provide { HidTransport.WithStreams(pads) } {
+        HidTransport.list_devices()?
+    }
+}
+
+test "the layer stacks above a hid transport of an outer provide" {
+    let h = FakeHidState.new()
+    h.devices.push(n4_found())
+    let hid_state = std.sync.Mutex.new(move h)
+    defer drop_hid_state(move hid_state)
+    let st = std.sync.Mutex.new(FakeStreamState.new())
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("127.0.0.1:7421"))
+    defer pads.release()
+
+    provide { HidTransport.Fake(hid_state), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        let found = list_with_streams(pads)?
+        assert found.len() == 2u64
+        assert found[0].stream_model == .Some("macrodeck")
+        assert found[1] == n4_found()
+        // Out of the inner `provide`, the transport is the HID transport only.
+        assert HidTransport.list_devices()? == [n4_found()]
+    }
+}
+
+test "a second provide of the layer operates the device that the first one opened" {
+    // The application provides the layer in its loop, and again in a function that the system
+    // calls while it runs a loop of its own. The two places have the same box.
+    let hid_state = std.sync.Mutex.new(FakeHidState.new())
+    defer drop_hid_state(move hid_state)
+    let s0 = FakeStreamState.new()
+    s0.answers = .Some(b"macrodeck 1".to_vec())
+    let st = std.sync.Mutex.new(move s0)
+    defer drop_stream_mutex(move st)
+    let clk = std.sync.Mutex.new(FakeClockState.new())
+    defer drop_stream_clock(move clk)
+    let pads = StreamBox.new(pad_at("serial"))
+    defer pads.release()
+    let copy = pads
+
+    provide { HidTransport.Fake(hid_state), ByteStream.Fake(st), SleepClock.Fake(clk) } {
+        {
+        let link = Link.new()
+        defer { provide { HidTransport.WithStreams(pads) } { link.close() } }
+        let first = provide { HidTransport.WithStreams(pads) } { link.next_event(100u64)? }
+        assert first == .Connected
+        assert pads.with { s => s.is_open() }
+
+        st.with { s => s.push_frame(FRAME_INPUT, key_report(0x03u8, 0x01u8)) }
+        let second = provide { HidTransport.WithStreams(copy) } { link.next_event(100u64)? }
+        let .Input(report) = second else { assert false; return }
+        assert report[9] == 0x03u8
+
+        // A write of the second place is a frame on the stream of the first one.
+        st.with { s => s.written.clear() }
+        provide { HidTransport.WithStreams(copy) } { link.device_view()?.keep_alive()? }
+        assert st.with { s => s.written_frames() } == [(FRAME_REPORT, b"CRT\x00\x00CONNECT".to_vec())]
+        }
+        assert !copy.with { s => s.is_open() }
+        assert st.with { s => s.open_count == 1u64 && s.close_count == 1u64 }
+        // No report of the device went to a HID interface.
+        assert hid_state.with { s => s.writes.is_empty() && s.open_count == 0u64 }
+    }
+}

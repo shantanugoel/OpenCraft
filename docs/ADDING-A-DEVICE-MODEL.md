@@ -10,15 +10,25 @@ example in each step is the VSD N4 Pro. Its facts are in
 [kb/n4-pro-hardware.md](kb/n4-pro-hardware.md). The protocol facts are in
 [kb/streamdock-protocol.md](kb/streamdock-protocol.md).
 
+The procedure is for a HID device. A device that obeys the StreamDock
+commands on a serial port needs the descriptor field `stream`, and the probe
+does not open it. See
+[decision 0048](decisions/0048-device-model-on-a-stream-of-bytes.md). The
+example of such a model is the macrodeck, in
+[kb/macrodeck.md](kb/macrodeck.md).
+
 ## What is proven, and what is not
 
-- **Designed, with no test.** The descriptor holds all data of a model
-  (rule 4). The Rust version of OpenCraft had a second test model that proved
-  this. The Blood version has no such test.
-- **Not proven.** No second real device was ever connected to OpenCraft. The
-  descriptors for `0x5548:0x1008` and `0x5548:0x1021` are not tested on
-  hardware. A real device can need a protocol detail that the N4 Pro does not
-  need. See [Limits](#limits).
+- **Tested with a second layout, below the window.** The descriptor holds
+  all data of a model (rule 4). The descriptor table has a second layout,
+  the macrodeck: 6 keys in 2 rows, 3 knobs, no bar panel, and no touch bar.
+  The tests of the device layer and one engine test operate it with a fake
+  transport. The window has no test with this layout. See
+  [Limits](#limits).
+- **Not proven.** No second real HID device was ever connected to OpenCraft.
+  The macrodeck is not a HID device. The descriptors for `0x5548:0x1008` and
+  `0x5548:0x1021` are not tested on hardware. A real device can need a
+  protocol detail that the N4 Pro does not need. See [Limits](#limits).
 
 ## Before you start
 
@@ -76,9 +86,10 @@ your data.
      in the issue. See [Limits](#limits).
 4. Add a first descriptor to `descriptors` in `pkg/core/device.blood`:
    the name, the model identifier, the VID, the PID, `packet_size:
-   protocol::PACKET_SIZE`, no surface, no control, and no setting
-   (`lowest_brightness: 0`, `knob_lights: 0`, `haptic: false`). The probe
-   opens only a device that is in the table.
+   protocol::PACKET_SIZE`, no surface, no control, no setting
+   (`lowest_brightness: 0`, `knob_lights: 0`, `haptic: false`),
+   `stream: .None`, and `animation: .None`. The probe opens only a device
+   that is in the table.
 5. Run `opencraft-probe identify`. It opens the vendor interface, and it reads
    the firmware version (feature report `0x01`). It sends no output report.
    Write down the firmware version.
@@ -218,6 +229,8 @@ N4 Pro entry as the example. Do not write a check for the model in other code.
 | `settings.lowest_brightness` | The lowest brightness value that changes the light | `15` |
 | `settings.knob_lights` | The number of knob lights, knob 1 first. 0: none. | `4` |
 | `settings.haptic` | True if the model has haptic feedback | `true` |
+| `stream` | `.None` for a HID device. A model on a stream of bytes has its facts here. See [decision 0048](decisions/0048-device-model-on-a-stream-of-bytes.md). | `.None` |
+| `animation` | `.None` for a model that shows only still images. A model that keeps the frames of an animation has its limits here. See [decision 0049](decisions/0049-animation-on-a-surface.md). | `.None` |
 
 Rules for each descriptor. The tests check them for the N4 Pro:
 
@@ -309,6 +322,7 @@ tests do not find them. Each limit has an issue, or it says when to make one.
 | Limit | Where | Issue |
 |---|---|---|
 | The window puts each knob in one row below the display. The descriptor has no place of a knob relative to the display. | `pkg/app/deck_rig.blood` | Make an issue if a model has a knob that is not below the display. Measure the place first, and write it in `docs/kb/`. |
+| The window paints the body of the N4 Pro for each model: 5 columns of keys, 4 bar panels, a touch bar, and 4 knobs. A model with other numbers gets that picture, with its controls at places in it. The macrodeck is such a model. | `pkg/app/hardware_tex.blood`, `pkg/app/deck_rig.blood` | Make an issue when a model with other numbers must have a correct picture |
 | Only protocol version 3 (512 bytes in, 1024 bytes out) is known. A device with other report sizes possibly has other commands and another report format. | `pkg/core/protocol.blood`, `events.blood` | Make an issue with the sizes of step 1 |
 | A surface can turn by 0° or 180° only. | `Rotation` in `pkg/core/device.blood` | Make an issue if a device needs a different turn |
 | The JPEG quality (90 for a slot image, 60 for the background) and the largest slot image come from the N4 Pro. A larger surface can give a slot image that the device does not show. | `pkg/core/image.blood`, [decision 0007](decisions/0007-jpeg-for-key-faces-and-bar-panels.md) | Make an issue if the check in step 3, item 5, fails |

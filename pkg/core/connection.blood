@@ -59,6 +59,38 @@ pub fn Device.send_image(d: Device, slot: u8, data: [u8]) needs { HidTransport }
     send_parts(d, data)?
 }
 
+/// Send an animation to the surface with the slot `slot`: the header, then the frames in
+/// parts. The device shows each frame for `delay_ms` milliseconds, again and again. Send
+/// `Device.commit` after it, as for an image.
+///
+/// Each frame must be ready for the surface, as an image for `Device.send_image` is. Only a
+/// model whose descriptor has `animation` knows this command. An animation needs 1 to 255
+/// frames.
+pub fn Device.send_animation(d: Device, slot: u8, frames: [Vec<u8>], delay_ms: u16) needs { HidTransport } fails { DeviceError } {
+    if d.descriptor.surface_at_slot(slot).is_none() {
+        fail .NoSuchSlot { slot }
+    }
+    if d.descriptor.animation.is_none() {
+        fail .Transport { message: "this device shows no animation" }
+    }
+    if frames.is_empty() || frames.len() > 255u64 {
+        fail .Transport { message: "an animation needs 1 to 255 frames, not ${frames.len()}" }
+    }
+    let total: u64 = 0u64
+    for frame in frames {
+        let _ = image_len_u32(frame)?
+        total += frame.len() + 4u64
+    }
+    let data: Vec<u8> = Vec.with_capacity(total)
+    for frame in frames {
+        data.push_u32_be(frame.len().to_u32())
+        data.push_bytes(frame)
+    }
+    let len = image_len_u32(data)?
+    d.send(cmd_animation_header(len, slot, frames.len().to_u8(), delay_ms))?
+    send_parts(d, data)?
+}
+
 /// Send an encoded temporary background image to the device. Send `Device.commit` after.
 pub fn Device.send_background(d: Device, data: [u8]) needs { HidTransport } fails { DeviceError } {
     let .Some(bg) = d.descriptor.background() else {

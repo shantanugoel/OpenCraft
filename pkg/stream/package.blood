@@ -1,0 +1,13 @@
+Package {
+    name: "oc.stream"
+    caps: []
+    deps: [
+        Dep { name: "oc.core" }
+    ]
+    ffi: Ffi {
+        symbols: ["oc_stream_*"]
+        macos: Link {
+            c_sources: ["src/stream_macos.c"]
+        }
+    }
+}

@@ -8,6 +8,22 @@ pub const BACKGROUND_LIMIT: u32 = 2u32
 /// The largest image that the engine decodes: a photo of 134 million pixels uses 512 MB.
 priv const MAX_IMAGE_PIXELS: u64 = 134_217_728u64
 
+/// The extension of the animated file of an image copy. The image copy of an animated file
+/// has a second file with the same name and this extension: the data of the animated file,
+/// with no change. See `ProfileStore.import_image`.
+pub const ANIMATION_EXTENSION: str = "anim"
+/// The largest animated file that the profile keeps, in bytes. The image copy of a larger file
+/// is a still image.
+pub const ANIMATION_LIMIT: u64 = 16_777_216u64
+/// The extension of a file of kept frames. To read a large animated file takes a long time,
+/// thus `ProfileStore.load_animation` keeps its result in a third file. Its name is the name
+/// of the image copy, the number of frames, the side, and this extension:
+/// `<name>.<frames>x<side>.film`. The file can go at any time: the function makes it again.
+pub const FILM_EXTENSION: str = "film"
+/// The first bytes of a file of kept frames. Change the number in it when
+/// `oc.core.read_animation` gives different frames for the same file.
+priv const FILM_MAGIC: [u8; 8] = [79u8, 67u8, 70u8, 73u8, 76u8, 77u8, 49u8, 10u8]
+
 /// Default profiles directory on macOS (`~/Library/Application Support/OpenCraft/profiles`).
 pub fn default_profiles_dir() -> Option<str> needs { std.sys.Env } {
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
@@ -165,8 +181,40 @@ priv fn resized(move img: image.Image, w: u32, h: u32, source: str) -> image.Ima
 }
 
 /// Copy the image file `path` for a surface. Return the image path for the profile.
+///
+/// An animated file (see `oc.core.read_animation`) gives an image copy of its first frame, and
+/// a second file with the data of the animated file: see `ANIMATION_EXTENSION`. A model that
+/// keeps frames uses the second file: see `ProfileStore.load_animation`. The image copy of a
+/// different profile directory keeps its animated file.
 pub fn ProfileStore.import_image(s: ProfileStore, path: str) -> str needs { std.sys.Fs } fails { Error } {
-    s.add_image(decode_source(read_source(path)?, path)?, path)?
+    let data = read_source(path)?
+    let img = decode_source(data, path)?
+    if is_animated_file(data) {
+        return write_copy(s, fit_image(move img, path)?, path, .Some(data))?
+    }
+    match kept_animation(path) {
+        .Some(kept) => write_copy(s, fit_image(move img, path)?, path, .Some(kept))?,
+        .None => s.add_image(move img, path)?,
+    }
+}
+
+/// True if the profile keeps `data` as the animated file of an image copy.
+priv fn is_animated_file(data: [u8]) -> bool {
+    data.len() <= ANIMATION_LIMIT && oc.core.is_animation(data)
+}
+
+/// The path of the animated file of the image copy at `png_path`.
+priv fn animation_path(png_path: str) -> str {
+    "${png_path[0u64..(png_path.len() - 3u64)]}${ANIMATION_EXTENSION}"
+}
+
+/// The data of the animated file of the image file at `path`, if `path` is the image copy of
+/// a profile directory and it has an animated file.
+priv fn kept_animation(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let name = try { std.path.file_name(path)? } catch { _ => return .None }
+    if !is_image_name(name) { return .None }
+    let data = try { std.sys.Fs.read(animation_path(path))? } catch { std.sys.IoError { .. } => return .None }
+    if is_animated_file(data) { .Some(move data) } else { .None }
 }
 
 /// Copy the image file `path` for the background of a page. `size` is the size of the
@@ -178,10 +226,15 @@ pub fn ProfileStore.import_background(s: ProfileStore, path: str, size: Size) ->
 /// Write a copy of an image that is not larger than `IMAGE_LIMIT`. The copy keeps the
 /// transparency, because the colour of the surface shows through it.
 pub fn ProfileStore.add_image(s: ProfileStore, move img: image.Image, source: str) -> str needs { std.sys.Fs } fails { Error } {
+    write_copy(s, fit_image(move img, source)?, source, .None)?
+}
+
+/// `img`, not larger than `IMAGE_LIMIT`.
+priv fn fit_image(move img: image.Image, source: str) -> image.Image fails { Error } {
     let limit = IMAGE_LIMIT.to_f64()
     let scale = std.num.min(1.0, std.num.min(limit / img.w.to_f64(), limit / img.h.to_f64()))
     let (w, h) = (scaled_side(img.w, scale), scaled_side(img.h, scale))
-    write_copy(s, resized(move img, w, h, source)?, source)?
+    resized(move img, w, h, source)?
 }
 
 /// Write a copy with the smallest size that covers `size`. The copy has no transparency: the
@@ -198,7 +251,7 @@ pub fn ProfileStore.add_background(s: ProfileStore, move img: image.Image, sourc
         }
         copy.pixels[at + 3u64] = 255u8
     }
-    write_copy(s, move copy, source)?
+    write_copy(s, move copy, source, .None)?
 }
 
 priv fn scaled_side(side: u32, scale: f64) -> u32 {
@@ -218,12 +271,24 @@ pub fn background_copy_size(w: u32, h: u32, size: Size) -> Size {
 }
 
 /// Write the image with a name from its data. Thus the same image gives the same file.
-priv fn write_copy(s: ProfileStore, move img: image.Image, source: str) -> str needs { std.sys.Fs } fails { Error } {
+///
+/// With `animation`, the data of an animated file, the image is the first frame of that file.
+/// The name then comes from the data of the animated file, thus two animated files with the
+/// same first frame give two image copies. The animated file is written first: an image copy
+/// that is there has its animated file.
+priv fn write_copy(s: ProfileStore, move img: image.Image, source: str, animation: Option<[u8]>) -> str needs { std.sys.Fs } fails { Error } {
     let png = try { image.png_encode(img)? } catch {
         e => fail .Image { message: "cannot use the image ${source}: ${image_reason(e)}" },
     }
-    let rel = image_name(png)
+    let rel = match animation {
+        .Some(data) => image_name(data),
+        .None => image_name(png),
+    }
     let path = std.path.join(s.dir, rel)
+    if animation is .Some(data) {
+        let kept = animation_path(path)
+        if !fs_exists(kept) { write_atomic(kept, data)? }
+    }
     if !fs_exists(path) { write_atomic(path, png)? }
     rel
 }
@@ -250,7 +315,98 @@ pub fn ProfileStore.load_image(s: ProfileStore, rel_path: str) -> image.Image ne
     decode_source(s.image_data(rel_path)?, std.path.join(s.dir, rel_path))?
 }
 
-/// Remove each image copy that neither `profile` nor `also` uses.
+/// The data of a file of kept frames for `animation`: `FILM_MAGIC`, the time of a frame in
+/// nanoseconds (8 bytes), the number of frames (4 bytes), then for each frame the length of a
+/// PNG (4 bytes) and the PNG. The numbers have the low byte first. `.None` if a frame cannot
+/// become a PNG.
+priv fn film_data(animation: oc.core.Animation) -> Option<Vec<u8>> {
+    let data: Vec<u8> = []
+    data.push_bytes(FILM_MAGIC)
+    data.push_u64_le(animation.delay_ms.to_u64() * 1_000_000u64)
+    data.push_u32_le(animation.frames.len().to_u32())
+    for frame in animation.frames {
+        let png = try { image.png_encode(frame)? } catch { _ => return .None }
+        if png.len() > 0xFFFF_FFFFu64 { return .None }
+        data.push_u32_le(png.len().to_u32())
+        data.push_bytes(png)
+    }
+    .Some(move data)
+}
+
+priv fn le_u32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) | (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+/// The animation in the data of a file of kept frames: see `film_data`. `.None` if the data is
+/// not such a file or is not complete.
+priv fn film_frames(data: [u8]) -> Option<oc.core.Animation> {
+    if data.len() < 20u64 || data[0u64..8u64] != FILM_MAGIC { return .None }
+    let nanos = le_u32(data, 8u64) | (le_u32(data, 12u64) << 32u64)
+    let count = le_u32(data, 16u64)
+    let at: u64 = 20u64
+    let frames: Vec<image.Image> = []
+    for _ in 0u64..count {
+        if data.len() - at < 4u64 { return .None }
+        let length = le_u32(data, at)
+        at += 4u64
+        if data.len() - at < length { return .None }
+        let frame = try { image.decode(data[at..(at + length)], image.Caps { max_pixels: MAX_IMAGE_PIXELS })? } catch { _ => return .None }
+        frames.push(move frame)
+        at += length
+    }
+    if frames.len() < 2u64 || at != data.len() { return .None }
+    let ms = std.num.clamp(nanos / 1_000_000u64, 1u64, 65535u64)
+    .Some(oc.core.Animation { frames: move frames, delay_ms: ms.to_u16() })
+}
+
+/// The animation of the image copy at `rel_path`, a path of the profile, with at most
+/// `max_frames` frames that are at most `max_side` pixels on a side. `.None`: the image copy
+/// is a still image.
+pub fn ProfileStore.load_animation(
+    s: ProfileStore,
+    rel_path: str,
+    max_frames: u64,
+    max_side: u32,
+) -> Option<oc.core.Animation> needs { std.sys.Fs } fails { Error } {
+    let .Some(name) = image_file_name(rel_path) else {
+        fail .Invalid { message: "the image path '${rel_path}' is not in the image directory of the profile" }
+    }
+    let stem = name[0u64..(name.len() - 4u64)]
+    let kept = std.path.join(s.image_dir(), "${stem}.${ANIMATION_EXTENSION}")
+    let film = std.path.join(s.image_dir(), "${stem}.${max_frames}x${max_side}.${FILM_EXTENSION}")
+    if (try { std.sys.Fs.read(film)? }) is .Ok(data) {
+        if film_frames(data) is .Some(animation) { return .Some(move animation) }
+    }
+    let data = try { std.sys.Fs.read(kept)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        e => fail io_error("cannot read", kept, e),
+    }
+    let animation = try { oc.core.read_animation(data, max_frames, max_side)? } catch {
+        e => fail .Image { message: "cannot use the animation ${kept}: ${image_reason(e)}" },
+    }
+    // The kept frames only save time. With no file, the next call reads the animated file
+    // again.
+    if animation is .Some(a) {
+        if film_data(a) is .Some(bytes) {
+            let _written = try { write_atomic(film, bytes)? }
+        }
+    }
+    animation
+}
+
+/// The name of the image copy that the file `name` of the image directory belongs to: the
+/// name itself for an image copy, and the name of the image copy for its animated file and
+/// for a file of its kept frames. `.None` for each other file.
+priv fn image_copy_of(name: str) -> Option<str> {
+    if is_image_name(name) { return .Some(name.clone()) }
+    if name.len() < 17u64 || name.byte(16u64) != 46u8 { return .None }
+    if !name.ends_with(".${ANIMATION_EXTENSION}") && !name.ends_with(".${FILM_EXTENSION}") { return .None }
+    let copy = "${name[0u64..16u64]}.png"
+    if is_image_name(copy) { .Some(move copy) } else { .None }
+}
+
+/// Remove each image copy that neither `profile` nor `also` uses, with its animated file and
+/// its files of kept frames.
 pub fn ProfileStore.remove_unused_images(s: ProfileStore, profile: Profile, also: [str]) needs { std.sys.Fs } fails { Error } {
     let used: Vec<str> = also.to_vec()
     for item in image_uses_of(profile) { used.push(item.0.clone()) }
@@ -260,19 +416,24 @@ pub fn ProfileStore.remove_unused_images(s: ProfileStore, profile: Profile, also
         e => fail io_error("cannot read", dir, e),
     }
     for file in files {
-        if !is_image_name(file.name) || used.contains("${IMAGE_DIR}/${file.name}") { continue }
+        let .Some(copy) = image_copy_of(file.name) else { continue }
+        if used.contains("${IMAGE_DIR}/${copy}") { continue }
         let path = std.path.join(dir, file.name)
         try { std.sys.Fs.remove(path)? } catch { e => fail io_error("cannot remove", path, e) }
     }
 }
 
-/// Copy each image that `profile` uses from the directory of `source`. The function does not
-/// copy an image that is missing there: the surface shows no image there either.
+/// Copy each image that `profile` uses from the directory of `source`, with its animated file.
+/// The function does not copy an image that is missing there: the surface shows no image there
+/// either.
 pub fn ProfileStore.copy_images_from(s: ProfileStore, source: ProfileStore, profile: Profile) needs { std.sys.Fs } fails { Error } {
     for item in image_uses_of(profile) {
         let from = std.path.join(source.dir, item.0)
         let to = std.path.join(s.dir, item.0)
         if fs_exists(to) || !fs_exists(from) { continue }
-        write_atomic(to, source.image_data(item.0)?)?
+        let data = source.image_data(item.0)?
+        let kept = animation_path(from)
+        if fs_exists(kept) { write_atomic(animation_path(to), read_source(kept)?)? }
+        write_atomic(to, data)?
     }
 }

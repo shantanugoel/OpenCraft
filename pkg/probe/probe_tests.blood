@@ -17,6 +17,7 @@ priv fn fake_found() -> oc.core.Found {
         usage_page: 0xFFA0u16,
         interface: 0,
         path: "fake:n4pro",
+        stream_model: .None,
     }
 }
 

@@ -131,6 +131,22 @@ pub fn cmd_image_header(payload_len: u32, slot: u8) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+/// Header for an animation transfer to `slot` (`ANI`). This command is not in the StreamDock
+/// protocol. Send it only to a model whose descriptor has `animation`.
+///
+/// The data follows in report-sized chunks, as for `cmd_image_header`. The data is, for each
+/// frame, its length (4 bytes, big-endian) and then its image. The device keeps the `frames`
+/// frames, and shows each one for `delay_ms` milliseconds, again and again, until the slot
+/// gets a different image.
+pub fn cmd_animation_header(payload_len: u32, slot: u8, frames: u8, delay_ms: u16) -> Vec<u8> {
+    let b = cmd_builder(b"ANI", 8u64)
+    b.push_u32_be(payload_len)
+    b.push_byte(slot)
+    b.push_byte(frames)
+    b.push_u16_be(delay_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// Header for a temporary frame background transfer (`BGPIC`).
 pub fn cmd_background_header(
     payload_len: u32,

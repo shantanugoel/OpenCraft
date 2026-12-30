@@ -116,6 +116,7 @@ To make a signed application bundle, use
 ```
 pkg/core/     device descriptors, protocol, input decoding, connection
 pkg/hid/      USB HID transport of macOS
+pkg/stream/   serial ports and TCP connections of macOS, for a device on a stream of bytes
 pkg/probe/    opencraft-probe, the hardware bring-up tool
 pkg/engine/   profile, bindings, handler interface, surface images, device owner
 pkg/text/     label text with Core Text

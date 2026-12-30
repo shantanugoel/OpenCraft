@@ -64,7 +64,7 @@ for the same thing.
   |  descriptors, protocol, transport                     |
   +---------------------------+---------------------------+
                               |
-                           USB HID
+              USB HID, or a stream of bytes
 ```
 
 A layer can use the layer below it. A layer cannot use a layer above it.
@@ -83,7 +83,7 @@ at the same time.
 
 | Layer | Package |
 |---|---|
-| Device layer | `pkg/core`, `pkg/hid` (transport of macOS) |
+| Device layer | `pkg/core`, `pkg/hid` (HID transport of macOS), `pkg/stream` (serial ports and TCP connections of macOS) |
 | Probe | `pkg/probe` |
 | Engine | `pkg/engine`, `pkg/text` (label text) |
 | GUI application | `pkg/app`, `pkg/sys` (macOS functions), `pkg/control` (control socket) |
@@ -100,7 +100,9 @@ the menu bar item and for the start at login is shell code in `pkg/app` and
 See decisions [0020](decisions/0020-menu-bar-item-and-dock-icon.md) and
 [0021](decisions/0021-start-at-login.md). A different program can control
 OpenCraft through a socket of the shell, when the user permits it. See
-[decision 0040](decisions/0040-control-socket.md). The layout of the window is in
+[decision 0040](decisions/0040-control-socket.md). A device model can be on a
+stream of bytes and not on USB HID. See
+[decision 0048](decisions/0048-device-model-on-a-stream-of-bytes.md). The layout of the window is in
 [decision 0029](decisions/0029-window-layout.md), and its design language is
 in [DESIGN.md](DESIGN.md). The built-in action handlers are not a layer:
 they use only the handler interface of the engine (rule 8).
@@ -143,7 +145,8 @@ These rules stay true in all phases.
    [kb/macos-permissions.md](kb/macos-permissions.md).
 7. **Tests without hardware.** The transport is behind an interface that has a
    fake implementation. All code above the transport can run in a test with no
-   device.
+   device. A stream of bytes is behind a second interface with a fake
+   implementation.
 
 ### Engine
 
@@ -188,7 +191,9 @@ These rules stay true in all phases.
     [0034](decisions/0034-device-dark-state.md).
 11. **One image, two destinations.** The engine makes the image for a surface
     one time. The device and the GUI show that same image. The GUI does not
-    make its own copy.
+    make its own copy. A device that keeps frames can show an animation of
+    that image: the GUI then shows the still image. See
+    [decision 0049](decisions/0049-animation-on-a-surface.md).
 
 ### Shell
 
@@ -216,5 +221,5 @@ you make one, write a decision record and remove the row.
 | Plug-in protocol, language, package format, and installation | After the first release | Rule 8 keeps this possible. |
 | Compatibility with Stream Deck plug-ins | After the first release | This is a different feature from our own plug-ins. See [kb/prior-art.md](kb/prior-art.md#stream-deck-plug-in-model). The main window has no web view: [decision 0029](decisions/0029-window-layout.md#23-no-web-view-in-the-main-window). |
 | Async runtime | When a need shows | See [decision 0003](decisions/0003-blocking-device-layer.md). |
-| Animation on surfaces | After the first release | |
+| Animation on a surface of a model that keeps no frames | After the first release | [Decision 0049](decisions/0049-animation-on-a-surface.md) is for a model that keeps the frames and shows them by itself. |
 | More device models, Windows, Linux | After the first release | Rule 4 keeps new models low in cost. The procedure for a new model is in [ADDING-A-DEVICE-MODEL.md](ADDING-A-DEVICE-MODEL.md). |

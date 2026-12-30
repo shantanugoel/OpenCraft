@@ -113,7 +113,9 @@ You can use an image file in place of an icon. Do one of these:
   be selected, and no text field must have the focus.
 
 OpenCraft accepts PNG, JPEG, BMP, WebP, and TIFF files. A different file
-shows a message above the cards.
+shows a message above the cards. OpenCraft also accepts a GIF file. A device
+that keeps the frames of an animation shows an animated GIF as an animation.
+Each other device, for example the N4 Pro, shows its first frame.
 
 The key face shows the image above the title. A transparent part of the
 image shows the fill of the key face.

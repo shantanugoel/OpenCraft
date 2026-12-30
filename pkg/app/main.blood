@@ -458,6 +458,7 @@ priv fn run_gui_app(
     assets_dir: str,
     login: bool,
     no_device: bool,
+    streams: Option<oc.core.StreamBox>,
 ) -> u8 needs {
     std.sys.Random,
     std.sys.Fs,
@@ -576,6 +577,7 @@ priv fn run_gui_app(
 
     state.control_toggle_dirty = state.shell.allow_control
     let app = LiveApp.new(move eng, move req_ch, move state, assets_dir, home, config_dir, no_device)
+    app.streams = streams
     let _shown = app.show_engine_events(oc.core.SleepClock.now_ns())
 
     let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, "OpenCraft", ui_theme_of(app.state.theme_mode), ui.SurfaceMode.Standard { start_hidden: !show_win })
@@ -816,6 +818,8 @@ pub fn main() -> u8 {
         oc.hid.Native,
         oc.hid.HidTransport.Live,
         oc.hid.SleepClock.Live,
+        oc.stream.Native,
+        oc.stream.ByteStream.Live,
         oc.text.Native,
         oc.text.TextRenderer.CoreText,
         oc.sys.Native,
@@ -991,6 +995,21 @@ priv fn run_headless_render(args: [str], out_path: str, assets_dir: str) -> u8 n
     0u8
 }
 
+/// The devices that are not HID devices: each model on a stream that has an address. The
+/// address is the value of the environment variable of the model, or the default address of
+/// the model. See `oc.core.StreamLink.address_text`.
+pub fn stream_devices_from_env() -> oc.core.StreamDevices needs { std.sys.Env } {
+    let out = oc.core.StreamDevices.new()
+    for d in oc.core.descriptors() {
+        if d.stream is .Some(link) {
+            if link.address_text(std.sys.Env.var(link.address_variable)) is .Some(text) {
+                out.add(d, text)
+            }
+        }
+    }
+    out
+}
+
 priv fn run_cli_or_app() -> u8 needs {
     std.sys.Random,
     std.sys.Fs,
@@ -1002,6 +1021,7 @@ priv fn run_cli_or_app() -> u8 needs {
     std.sys.Unix,
     std.sys.Net,
     oc.core.HidTransport,
+    oc.core.ByteStream,
     oc.core.SleepClock,
     oc.engine.TextRenderer,
     oc.actions.SystemHost,
@@ -1064,10 +1084,16 @@ priv fn run_cli_or_app() -> u8 needs {
             let no_device = std.sys.Env.var("OPENCRAFT_NO_DEVICE").is_some() || has_flag(args, "--no-device")
             if no_device {
                 provide { HidTransport.Disabled } {
-                    run_gui_app(profiles_dir, config_dir, home, assets_dir, login, true)
+                    run_gui_app(profiles_dir, config_dir, home, assets_dir, login, true, .None)
                 }
             } else {
-                run_gui_app(profiles_dir, config_dir, home, assets_dir, login, false)
+                // The devices on streams are above the HID devices. `live_tick` provides the
+                // same layer.
+                let streams = oc.core.StreamBox.new(stream_devices_from_env())
+                defer streams.release()
+                provide { oc.core.HidTransport.WithStreams(streams) } {
+                    run_gui_app(profiles_dir, config_dir, home, assets_dir, login, false, .Some(streams))
+                }
             }
         },
     }
